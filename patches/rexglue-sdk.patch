@@ -72,19 +72,47 @@ index c2f70ba..5c441f2 100644
 +REXCVAR_DECLARE(bool, audio_stats);
  REXCVAR_DECLARE(bool, ffmpeg_verbose);
 diff --git a/include/rex/audio/sdl/sdl_audio_driver.h b/include/rex/audio/sdl/sdl_audio_driver.h
-index f8949ca..9068aec 100644
+index f8949ca..32d19ce 100644
 --- a/include/rex/audio/sdl/sdl_audio_driver.h
 +++ b/include/rex/audio/sdl/sdl_audio_driver.h
-@@ -49,6 +49,9 @@ class SDLAudioDriver : public AudioDriver {
+@@ -49,6 +49,13 @@ class SDLAudioDriver : public AudioDriver {
    std::queue<float*> frames_queued_ = {};
    std::stack<float*> frames_unused_ = {};
    std::mutex frames_mutex_ = {};
 +  // audio_stats, touched by the device callback only.
 +  uint32_t stats_played_ = 0;
 +  uint32_t stats_silent_ = 0;
++  // Gaps (the game late with its audio): the last samples played, to fade out from them, and
++  // whether the device is in a gap, to fade the next frame in. Device callback only.
++  float last_samples_[frame_channels_] = {};
++  bool in_gap_ = true;
  };
  
  }  // namespace rex::audio::sdl
+diff --git a/include/rex/audio/xma/context.h b/include/rex/audio/xma/context.h
+index 8426798..12825fb 100644
+--- a/include/rex/audio/xma/context.h
++++ b/include/rex/audio/xma/context.h
+@@ -248,6 +248,10 @@ class XmaContext {
+                                uint32_t current_input_packet_count);
+   uint32_t GetNextPacketReadOffset(uint8_t* buffer, uint32_t next_packet_index,
+                                    uint32_t current_input_packet_count);
++  // The next packet of the same sub-stream with a frame start, in the current or the next
++  // input buffer (offset relative to that buffer).
++  uint32_t GetNextPacketReadOffset(XMA_CONTEXT_DATA* data, uint32_t next_packet_index,
++                                   uint32_t current_input_packet_count);
+   uint8_t* GetCurrentInputBuffer(XMA_CONTEXT_DATA* data);
+ 
+   void Decode(XMA_CONTEXT_DATA* data);
+@@ -304,6 +308,8 @@ class XmaContext {
+   // samples are still being assembled, so they land one decode after the frame
+   // they describe.
+   bool carry_valid_ = false;
++  // The last frame decoded was followed by the stream's end marker (a zero frame header).
++  bool stream_end_ = false;
+   uint8_t pending_output_limit_ = 0;
+   uint8_t pending_start_skip_ = 0;
+ };
 diff --git a/include/rex/graphics/command_processor.h b/include/rex/graphics/command_processor.h
 index da8e432..4c57d1b 100644
 --- a/include/rex/graphics/command_processor.h
@@ -2802,7 +2830,7 @@ index 7a711a8..d77c5d4 100644
            REXAPU_DEBUG("AudioWorker: callback returned for client {}", index);
          }
 diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
-index 20a2cd8..559c2a4 100644
+index 20a2cd8..4a407bf 100644
 --- a/src/audio/sdl/sdl_audio_driver.cpp
 +++ b/src/audio/sdl/sdl_audio_driver.cpp
 @@ -10,6 +10,7 @@
@@ -2813,15 +2841,39 @@ index 20a2cd8..559c2a4 100644
  #include <array>
  #include <cstring>
  
-@@ -187,6 +188,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+@@ -158,6 +159,11 @@ void SDLAudioDriver::Shutdown() {
+   }
+ }
+ 
++namespace {
++// About 2.7 ms at 48 kHz: short enough not to be heard as a fade, long enough to avoid a click.
++constexpr uint32_t kGapFadeSamples = 128;
++}  // namespace
++
+ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
+                                  [[maybe_unused]] int total_amount) {
+   SCOPE_profile_cpu_f("apu");
+@@ -187,6 +193,19 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
          sdl_callback_count++;
        }
        std::memset(data, 0, len);
++      // A gap starts: ramp down from the last samples instead of stepping to zero, which
++      // clicks (shader compiles and other stutters on slower machines).
++      const uint32_t channels = std::max<uint8_t>(driver->sdl_device_channels_, 1);
++      if (!driver->in_gap_ && channels <= frame_channels_) {
++        for (uint32_t i = 0; i < kGapFadeSamples; ++i) {
++          const float weight = 1.0f - float(i + 1) / float(kGapFadeSamples);
++          for (uint32_t c = 0; c < channels; ++c) {
++            data[i * channels + c] = driver->last_samples_[c] * weight;
++          }
++        }
++      }
++      driver->in_gap_ = true;
 +      ++driver->stats_silent_;
        if (!SDL_PutAudioStreamData(stream, data, len)) {
          REXAPU_ERROR("SDL_PutAudioStreamData() failed while filling silence: {}", SDL_GetError());
          break;
-@@ -195,6 +197,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+@@ -195,6 +214,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
      } else {
        auto buffer = driver->frames_queued_.front();
        driver->frames_queued_.pop();
@@ -2829,7 +2881,32 @@ index 20a2cd8..559c2a4 100644
        if (REXCVAR_GET(audio_mute)) {
          std::memset(data, 0, len);
        } else {
-@@ -225,6 +228,26 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+@@ -212,6 +232,24 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+             break;
+         }
+       }
++      {
++        const uint32_t channels = std::max<uint8_t>(driver->sdl_device_channels_, 1);
++        if (channels <= frame_channels_) {
++          // After a gap, fade in so the sound resumes without a click.
++          if (driver->in_gap_) {
++            for (uint32_t i = 0; i < kGapFadeSamples; ++i) {
++              const float weight = float(i + 1) / float(kGapFadeSamples);
++              for (uint32_t c = 0; c < channels; ++c) {
++                data[i * channels + c] *= weight;
++              }
++            }
++          }
++          for (uint32_t c = 0; c < channels; ++c) {
++            driver->last_samples_[c] = data[(channel_samples_ - 1) * channels + c];
++          }
++        }
++        driver->in_gap_ = false;
++      }
+       if (!SDL_PutAudioStreamData(stream, data, len)) {
+         REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
+         driver->frames_unused_.push(buffer);
+@@ -225,6 +263,26 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
      }
    }
    SDL_stack_free(data);
@@ -2936,6 +3013,270 @@ index 68da0cf..89d3503 100644
    sdldriver->Shutdown();
    delete sdldriver;
  }
+diff --git a/src/audio/xma_context.cpp b/src/audio/xma_context.cpp
+index 11b83be..d081f8b 100644
+--- a/src/audio/xma_context.cpp
++++ b/src/audio/xma_context.cpp
+@@ -10,11 +10,13 @@
+ */
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstring>
+ 
+ #include <rex/audio/xma/context.h>
+ #include <rex/audio/xma/decoder.h>
+ #include <rex/audio/xma/helpers.h>
++#include <rex/cvar.h>
+ #include <rex/dbg.h>
+ #include <rex/logging.h>
+ #include <rex/memory/ring_buffer.h>
+@@ -36,6 +38,23 @@ extern "C" {
+ // Credits for most of this code goes to:
+ // https://github.com/koolkdev/libertyv/blob/master/libav_wrapper/xma2dec.c
+ 
++REXCVAR_DEFINE_BOOL(xma_realign_decoder_delay, true, "Audio",
++                    "Shift the decoder's output by its start delay so samples line up with "
++                    "the bitstream, splicing the tail of each frame onto the next; off outputs "
++                    "each decoded frame as it is (Xenia Canary's behavior)")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
++REXCVAR_DEFINE_BOOL(xma_flush_tail, true, "Audio",
++                    "When a voice runs out of input, output the tail of its last frame that the "
++                    "realignment holds back; without it every sound loses its last ~320 samples "
++                    "and ends in a click")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++REXCVAR_DEFINE_BOOL(xma_clear_stale_output, true, "Audio",
++                    "When a voice runs out of input, fill the unwritten part of its output "
++                    "buffer with silence, so a game reading past the end hears silence instead "
++                    "of an old sound")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
+ namespace rex::audio {
+ 
+ using stream::BitStream;
+@@ -133,16 +152,57 @@ bool XmaContext::Work() {
+   }
+ 
+   while (remaining_subframe_blocks_in_output_buffer_ >= minimum_subframe_decode_count) {
++    const uint32_t pre_decode_offset = data.input_buffer_read_offset;
++    const uint8_t pre_remaining_subframes = current_frame_remaining_subframes_;
+     Decode(&data);
+     Consume(&output_rb, &data);
+ 
+-    if (!data.IsAnyInputBufferValid() || data.error_status == 4) {
++    // Deliver the rest of a frame even when the input ran out: only XMAEnableContext kicks
++    // the context again, so a frame left half written here would be lost (from Xenia Canary).
++    if ((!data.IsAnyInputBufferValid() || data.error_status == 4) &&
++        current_frame_remaining_subframes_ == 0) {
++      // End of the stream: the realignment still holds the last frame's tail. Output it as a
++      // final frame (tail, then silence) so the sound decays as encoded instead of being cut.
++      if (REXCVAR_GET(xma_flush_tail) && REXCVAR_GET(xma_realign_decoder_delay) && carry_valid_ &&
++          stream_end_ && !data.IsAnyInputBufferValid()) {
++        const size_t pad_bytes = kDecoderStartPadding * kBytesPerSample << data.is_stereo;
++        const size_t frame_bytes = kBytesPerFrameChannel << data.is_stereo;
++        const size_t carry_bytes = frame_bytes - pad_bytes;
++        std::memcpy(raw_frame_.data(), carry_frame_.data(), carry_bytes);
++        std::memset(raw_frame_.data() + carry_bytes, 0, pad_bytes);
++        current_frame_remaining_subframes_ = 4 << data.is_stereo;
++        loop_frame_output_limit_ = pending_output_limit_;
++        current_frame_remaining_subframes_ -=
++            std::min(pending_start_skip_, current_frame_remaining_subframes_);
++        carry_valid_ = false;
++        continue;
++      }
++      break;
++    }
++    // No progress: Decode kept the offset and produced nothing.
++    if (pre_remaining_subframes == 0 && data.input_buffer_read_offset == pre_decode_offset &&
++        current_frame_remaining_subframes_ == 0) {
+       break;
+     }
+   }
+ 
+   data.output_buffer_write_offset = output_rb.write_offset() / kOutputBytesPerBlock;
+ 
++  // The stream ended: the free part of the output buffer still holds earlier sounds. Silence it
++  // without moving the offsets, for games that read a little past what was written.
++  if (REXCVAR_GET(xma_clear_stale_output) && stream_end_ && !data.IsAnyInputBufferValid() &&
++      current_frame_remaining_subframes_ == 0) {
++    const uint32_t capacity = data.output_buffer_block_count * kOutputBytesPerBlock;
++    uint8_t* out = memory()->TranslatePhysical(data.output_buffer_ptr);
++    const size_t free_bytes = output_rb.write_count();
++    const size_t start = output_rb.write_offset();
++    if (out && capacity && free_bytes <= capacity && start < capacity) {
++      const size_t first = std::min(free_bytes, capacity - start);
++      std::memset(out + start, 0, first);
++      std::memset(out, 0, free_bytes - first);
++    }
++  }
++
+   if (output_rb.empty()) {
+     data.output_buffer_valid = 0;
+   }
+@@ -204,6 +264,7 @@ void XmaContext::ResetDecoderState() {
+   decoded_frame_.fill(0);
+   carry_frame_.fill(0);
+   carry_valid_ = false;
++  stream_end_ = false;
+   pending_output_limit_ = 0;
+   pending_start_skip_ = 0;
+   current_frame_remaining_subframes_ = 0;
+@@ -303,8 +364,13 @@ const uint8_t* XmaContext::GetNextPacket(XMA_CONTEXT_DATA* data, uint32_t next_p
+     REXAPU_ERROR("XmaContext {}: Buffer marked valid but has null pointer!", id());
+     return nullptr;
+   }
++  // The packet a skip count points at may lie past the first packet of the next buffer.
++  const uint32_t index_in_next = next_packet_index - current_input_packet_count;
++  if (index_in_next >= data->GetInputBufferPacketCount(next_buffer_index)) {
++    return nullptr;
++  }
+ 
+-  return memory()->TranslatePhysical(next_buffer_address);
++  return memory()->TranslatePhysical(next_buffer_address) + index_in_next * kBytesPerPacket;
+ }
+ 
+ uint32_t XmaContext::GetNextPacketReadOffset(uint8_t* buffer, uint32_t next_packet_index,
+@@ -316,12 +382,38 @@ uint32_t XmaContext::GetNextPacketReadOffset(uint8_t* buffer, uint32_t next_pack
+     if (packet_frame_offset <= kMaxFrameSizeinBits) {
+       return (next_packet_index * kBitsPerPacket) + packet_frame_offset;
+     }
+-    next_packet_index++;
++    // No frame starts here: this packet only continues a split frame. Its own skip count leads
++    // to the next packet of the same sub-stream; the packets in between belong to other
++    // streams (from Xenia Canary).
++    const uint8_t next_skip = xma::GetPacketSkipCount(next_packet);
++    if (next_skip == 0xFF) {
++      break;
++    }
++    next_packet_index += next_skip + 1;
+   }
+ 
+   return kBitsPerPacketHeader;
+ }
+ 
++uint32_t XmaContext::GetNextPacketReadOffset(XMA_CONTEXT_DATA* data, uint32_t next_packet_index,
++                                             uint32_t current_input_packet_count) {
++  uint32_t buffer_index = data->current_buffer;
++  if (next_packet_index >= current_input_packet_count) {
++    buffer_index ^= 1;
++    next_packet_index -= current_input_packet_count;
++  }
++  if (!data->IsInputBufferValid(buffer_index)) {
++    return kBitsPerPacketHeader;
++  }
++  const uint32_t address = data->GetInputBufferAddress(buffer_index);
++  const uint32_t packet_count = data->GetInputBufferPacketCount(buffer_index);
++  if (!address || next_packet_index >= packet_count) {
++    return kBitsPerPacketHeader;
++  }
++  return GetNextPacketReadOffset(memory()->TranslatePhysical(address), next_packet_index,
++                                 packet_count);
++}
++
+ memory::RingBuffer XmaContext::PrepareOutputRingBuffer(XMA_CONTEXT_DATA* data) {
+   const uint32_t output_capacity = data->output_buffer_block_count * kOutputBytesPerBlock;
+   const uint32_t output_read_offset = data->output_buffer_read_offset * kOutputBytesPerBlock;
+@@ -359,6 +451,16 @@ kPacketInfo XmaContext::GetPacketInfo(uint8_t* packet, uint32_t frame_offset) {
+ 
+   while (true) {
+     if (stream.BitsRemaining() < kBitsPerFrameHeader) {
++      // This frame's 15-bit header runs into the next packet. Count it anyway, or the
++      // previous frame passes for the packet's last and this one is skipped; size 0 sends it
++      // to the split-header path (from Xenia Canary).
++      if (stream.BitsRemaining() > 0) {
++        if (stream.offset_bits() == frame_offset) {
++          packet_info.current_frame_ = packet_info.frame_count_;
++          packet_info.current_frame_size_ = 0;
++        }
++        packet_info.frame_count_++;
++      }
+       break;
+     }
+ 
+@@ -474,8 +576,6 @@ int XmaContext::PrepareDecoder(int sample_rate, bool is_two_channel) {
+   uint32_t channels = is_two_channel ? 2 : 1;
+   if (av_context_->sample_rate != sample_rate ||
+       av_context_->channels != static_cast<int>(channels)) {
+-    REXAPU_NOISY_DEBUG("XmaContext {}: Codec reinit: rate {} -> {}, channels {} -> {}", id(),
+-                       av_context_->sample_rate, sample_rate, av_context_->channels, channels);
+     avcodec_free_context(&av_context_);
+     av_context_ = avcodec_alloc_context3(av_codec_);
+ 
+@@ -588,9 +688,11 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
+ 
+   // Full packet skip (0xFF) -- no new frames begin in this packet.
+   if (skip_count == 0xFF) {
++    const uint32_t next_packet_index_skip = packet_index + 1;
+     uint32_t next_input_offset =
+-        GetNextPacketReadOffset(current_input_buffer, packet_index + 1, current_input_packet_count);
+-    if (next_input_offset == kBitsPerPacketHeader) {
++        GetNextPacketReadOffset(data, next_packet_index_skip, current_input_packet_count);
++    if (next_packet_index_skip >= current_input_packet_count ||
++        next_input_offset == kBitsPerPacketHeader) {
+       SwapInputBuffer(data);
+     }
+     data->input_buffer_read_offset = next_input_offset;
+@@ -667,6 +769,17 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
+   }
+   PreparePacket(packet_info.current_frame_size_, padding_start);
+   const bool decoded = DecodePacket(av_context_, av_packet_, av_frame_);
++  // A sound's last packet ends with a zero frame header after its last frame; a stream fed
++  // in pieces (rain, ambience) has none, so running out of input there is only a late refill.
++  stream_end_ = false;
++  if (packet_info.isLastFrameInPacket()) {
++    const uint32_t frame_end = relative_offset + packet_info.current_frame_size_;
++    if (frame_end + kBitsPerFrameHeader <= kBitsPerPacket) {
++      BitStream end_stream(packet, kBitsPerPacket);
++      end_stream.SetOffset(frame_end);
++      stream_end_ = end_stream.Peek(kBitsPerFrameHeader) == 0;
++    }
++  }
+   if (decoded) {
+     ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), bool(data->is_stereo),
+                  decoded_frame_.data());
+@@ -689,7 +802,15 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
+                                  : 0;
+     loop_start_skip_pending_ = false;
+ 
+-    if (carry_valid_) {
++    if (!REXCVAR_GET(xma_realign_decoder_delay)) {
++      // Output the decoded frame as it is.
++      std::memcpy(raw_frame_.data(), decoded_frame_.data(), kBytesPerFrameChannel << data->is_stereo);
++      current_frame_remaining_subframes_ = 4 << data->is_stereo;
++      loop_frame_output_limit_ = decoded_output_limit;
++      current_frame_remaining_subframes_ -=
++          std::min(decoded_start_skip, current_frame_remaining_subframes_);
++      carry_valid_ = false;
++    } else if (carry_valid_) {
+       std::memcpy(raw_frame_.data(), carry_frame_.data(), carry_bytes);
+       std::memcpy(raw_frame_.data() + carry_bytes, decoded_frame_.data(), pad_bytes);
+ 
+@@ -723,10 +844,13 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
+   }
+ 
+   uint32_t next_input_offset =
+-      GetNextPacketReadOffset(current_input_buffer, next_packet_index, current_input_packet_count);
++      GetNextPacketReadOffset(data, next_packet_index, current_input_packet_count);
+ 
+-  if (next_input_offset == kBitsPerPacketHeader) {
++  if (next_packet_index >= current_input_packet_count ||
++      next_input_offset == kBitsPerPacketHeader) {
+     SwapInputBuffer(data);
++  }
++  if (next_input_offset == kBitsPerPacketHeader) {
+     if (data->IsAnyInputBufferValid()) {
+       next_input_offset = xma::GetPacketFrameOffset(
+           memory()->TranslatePhysical(data->GetCurrentInputBufferAddress()));
+@@ -808,7 +932,7 @@ void XmaContext::ConvertFrame(const uint8_t** samples, bool is_two_channel,
+       float scaled_sample = rex::clamp_float(in[i], -1.0f, 1.0f) * scale;
+ 
+       // Convert the sample and output it in big endian.
+-      auto sample = static_cast<int16_t>(scaled_sample);
++      auto sample = static_cast<int16_t>(std::lrintf(scaled_sample));
+       out[o++] = rex::byte_swap(sample);
+     }
+   }
 diff --git a/src/core/perf/counter.cpp b/src/core/perf/counter.cpp
 index 536009e..d435fe3 100644
 --- a/src/core/perf/counter.cpp
