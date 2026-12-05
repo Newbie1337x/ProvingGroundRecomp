@@ -13,14 +13,19 @@ double PresentedFps();
 // runs the game uncapped and, unless it is 0, holds it at that many frames per second.
 void ApplyFrameRateLimit();
 
-// With log_frame_stats, logs frame times and waits every 5 seconds; called after each swap
-// (see pg_spin_waits.cpp).
-void LogFrameStats(const uint8_t* base);
-// After each swap: waits for the main loop's next frame (see pg_spin_waits.cpp).
-void WaitForNewMainLoopFrame();
 // The engine's game time in milliseconds: the sum of its frame times over the main loop's frames.
 // It stops while the main loop does (loading), so input scripts timed by it replay the same at
-// any frame rate (see pg_spin_waits.cpp).
+// any frame rate.
 uint32_t EngineTimeMillis();
+
+// Starts or pauses the pacing_trace_csv trace (the measurement window of an input replay).
+void SetPacingTraceActive(bool active);
+
+// pg_spin_waits.cpp: with log_frame_stats, logs frame times and waits every 5 seconds (called
+// after each swap, on the render thread).
+void LogFrameStats(const uint8_t* base);
+// pg_spin_waits.cpp: after the main loop handed a frame to the render thread (hand_over: the
+// main loop's argument), on the main loop thread: performance hints and the sleeping wait.
+void AfterMainLoopHandOver(const uint8_t* base, uint32_t hand_over);
 
 }  // namespace pg

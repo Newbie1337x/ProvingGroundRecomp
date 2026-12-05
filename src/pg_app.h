@@ -14,7 +14,9 @@
 #include <rex/ui/keybinds.h>
 #include <rex/ui/overlay/debug_overlay.h>
 
+#include "pg_frame_pacing.h"
 #include "pg_input_script.h"
+#include "pg_menu_input.h"
 #include "pg_sampler.h"
 #include "pg_ui.h"
 
@@ -68,13 +70,15 @@ class PgApp : public rex::ReXApp {
     // The launcher has a window of its own, shown before the renderer is chosen and the game's
     // window opens.
     if (LauncherWanted(pg::CheckGameFolder(StartupFolder({})))) {
-      if (!pg::RunLauncherWindow(config_path_, StartupFolder({}))) {
+      bool window_opened = true;
+      if (!pg::RunLauncherWindow(config_path_, StartupFolder({}), &window_opened)) {
         REXLOG_INFO("Launcher closed");
         std::exit(0);
       }
       // Again, for the GPU plugin's settings the launcher changed; the plugin reads them below.
       rex::cvar::LoadConfig(config_path_);
-      launcher_shown_ = true;
+      // When the window could not open, the in-game launcher shows instead.
+      launcher_shown_ = window_opened;
     }
 #endif
 
@@ -150,6 +154,11 @@ class PgApp : public rex::ReXApp {
   }
 
   void OnPostSetup() override {
+    // View + Menu on a controller opens the options menu (no keyboard on handhelds).
+    pg::InstallMenuInput(
+        static_cast<rex::input::InputSystem*>(runtime()->input_system()), [this](bool open) {
+          app_context().CallInUIThread([this, open] { SetMenuOpen(open); });
+        });
     const std::string sample_path = REXCVAR_GET(sample_profile);
     if (!sample_path.empty()) {
       sampler_ = std::make_unique<PgSampler>(sample_path, REXCVAR_GET(sample_period_ms));
@@ -163,8 +172,10 @@ class PgApp : public rex::ReXApp {
     }
     const std::string timeline_path = REXCVAR_GET(timeline_trace);
     if (!timeline_path.empty()) rex::perf::TimelineSetPath(timeline_path);
-    if (sampler_ || !timeline_path.empty()) {
+    const bool pacing_trace = !REXCVAR_QUERY(std::string, pacing_trace_csv).empty();
+    if (sampler_ || !timeline_path.empty() || pacing_trace) {
       auto set_active = [this](bool active) {
+        pg::SetPacingTraceActive(active);
         if (sampler_) sampler_->SetActive(active);
         rex::perf::TimelineSetActive(active);
         // The title hard-exits the process, so OnShutdown may never run.
@@ -250,15 +261,9 @@ class PgApp : public rex::ReXApp {
         rex::ui::UnregisterBind(bind);
       }
     }
-    rex::ui::RegisterBind("bind_pg_menu", "Insert", "Toggle the options menu", [this, drawer] {
-      if (menu_) {
-        CloseMenu();
-      } else {
-        menu_ = std::make_unique<pg::GameMenu>(drawer, config_path_, [this] {
-          app_context().CallInUIThreadDeferred([this] { CloseMenu(); });
-        });
-      }
-    });
+    drawer_ = drawer;
+    rex::ui::RegisterBind("bind_pg_menu", "Insert", "Toggle the options menu",
+                          [this] { SetMenuOpen(!menu_); });
     rex::ui::RegisterBind("bind_pg_fullscreen", "F11", "Toggle fullscreen", [this] {
       const bool fullscreen = rex::cvar::Query<bool>("fullscreen");
       rex::cvar::SetFlagByName("fullscreen", fullscreen ? "false" : "true");
@@ -306,8 +311,10 @@ class PgApp : public rex::ReXApp {
   }
 
   void OnShutdown() override {
+    pg::StopMenuRequests();
     launcher_.reset();
-    menu_.reset();
+    CloseMenu();
+    drawer_ = nullptr;
     fps_overlay_.reset();
     rex::ui::UnregisterBind("bind_pg_menu");
     rex::ui::UnregisterBind("bind_pg_fullscreen");
@@ -331,8 +338,22 @@ class PgApp : public rex::ReXApp {
   bool launcher_shown_ = false;
   std::unique_ptr<pg::GameMenu> menu_;
   std::unique_ptr<pg::FpsOverlay> fps_overlay_;
+  rex::ui::ImGuiDrawer* drawer_ = nullptr;
 
-  void CloseMenu() { menu_.reset(); }
+  // Opens or closes the options menu (UI thread): Insert, the controller combo, Resume.
+  void SetMenuOpen(bool open) {
+    if (open && !menu_ && drawer_) {
+      menu_ = std::make_unique<pg::GameMenu>(drawer_, config_path_, [this] {
+        app_context().CallInUIThreadDeferred([this] { CloseMenu(); });
+      });
+    } else if (!open) {
+      menu_.reset();
+    }
+    // Also when nothing changed: the controller filter may have asked for a menu that could not
+    // open, and must not keep the controllers from the game.
+    pg::SetMenuInputOpen(menu_ != nullptr);
+  }
+  void CloseMenu() { SetMenuOpen(false); }
 
   // The game folder to start with: the saved or given one, or a "game" folder next to the
   // executable, which is found without asking.
@@ -354,10 +375,16 @@ class PgApp : public rex::ReXApp {
   static bool LauncherWanted(const pg::GameFolderCheck& check) {
     const bool playable = check.status == pg::GameFolderCheck::Status::kOk ||
                           check.status == pg::GameFolderCheck::Status::kUnknownVersion;
+#if REX_PLATFORM_ANDROID
+    // The setup activity always passes the folder it found; the launcher still shows for its
+    // settings (resolution and the rest), as on PC.
+    return !playable || REXCVAR_GET(launcher) || REXCVAR_GET(show_launcher);
+#else
     const auto* root_info = rex::cvar::GetFlagInfo("game_data_root");
     const bool from_command_line =
         root_info && root_info->source == rex::cvar::Source::kCommandLine;
     return !playable || REXCVAR_GET(launcher) ||
            (!from_command_line && REXCVAR_GET(show_launcher));
+#endif
   }
 };

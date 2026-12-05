@@ -25,12 +25,14 @@ import java.io.File;
  */
 public class SetupActivity extends Activity {
     static final String EXTRA_GAME_FOLDER = "game_folder";
-    private static final String PREFS = "setup";
-    private static final String KEY_FOLDER = "game_folder";
+    static final String PREFS = "setup";
+    static final String KEY_FOLDER = "game_folder";
     private static final int REQUEST_PICK_FOLDER = 1;
 
     private String message;
     private boolean pickAfterPermission;
+    // The game started from this screen once: coming back here (the game ended) shows it.
+    private boolean startedOnce;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -50,7 +52,9 @@ public class SetupActivity extends Activity {
         File game = currentGameFolder();
         // `adb shell am start -n <package>/.SetupActivity --ez autostart true` starts the game
         // without a touch (for testing over adb; some phones ignore injected touches).
-        if (game != null && getIntent().getBooleanExtra("autostart", false)) {
+        // With a game folder the game starts at once: its launcher has the settings and a
+        // "Change game folder" button. This screen is for finding the game the first time.
+        if (game != null && !startedOnce) {
             getIntent().removeExtra("autostart");
             startGame(game);
             return;
@@ -69,7 +73,7 @@ public class SetupActivity extends Activity {
         return getSharedPreferences(PREFS, MODE_PRIVATE);
     }
 
-    private static boolean hasAllFilesAccess() {
+    static boolean hasAllFilesAccess() {
         return Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager();
     }
 
@@ -106,7 +110,7 @@ public class SetupActivity extends Activity {
     }
 
     /** The folder itself, or the one game folder directly inside it (as on PC). */
-    private static File resolveGameFolder(File folder) {
+    static File resolveGameFolder(File folder) {
         if (folder == null || !folder.isDirectory()) return null;
         if (isGameFolder(folder)) return folder;
         File[] children = folder.listFiles();
@@ -123,7 +127,7 @@ public class SetupActivity extends Activity {
      * /storage/emulated/0/Games/THPG; a "&lt;volume-uuid&gt;:path" tree becomes /storage/&lt;uuid&gt;/path.
      * Returns null for folders that are not on a local volume (cloud providers, apps).
      */
-    private static File treeUriToPath(Uri uri) {
+    static File treeUriToPath(Uri uri) {
         if (uri == null || !"com.android.externalstorage.documents".equals(uri.getAuthority())) {
             return null;
         }
@@ -140,6 +144,7 @@ public class SetupActivity extends Activity {
     // --- Actions ---
 
     private void startGame(File game) {
+        startedOnce = true;
         Intent intent = new Intent(this, GameActivity.class);
         intent.putExtra(EXTRA_GAME_FOLDER, game.getAbsolutePath());
         startActivity(intent);

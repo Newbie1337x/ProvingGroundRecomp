@@ -82,10 +82,11 @@ void ConfigureLauncherStyle(ImGuiStyle& style);
 bool DrawLauncher(LauncherState& state);
 }  // namespace ui
 // Shows the launcher window until Play (returns the game folder) or until it is closed
-// (nullopt), and saves the settings. If the window cannot open, returns the given folder. Windows
-// only.
+// (nullopt), and saves the settings. If the window cannot open, returns the given folder and sets
+// *window_opened (when given) to false. Windows only.
 std::optional<std::filesystem::path> RunLauncherWindow(const std::filesystem::path& config_path,
-                                                       const std::filesystem::path& folder);
+                                                       const std::filesystem::path& folder,
+                                                       bool* window_opened = nullptr);
 
 // Start screen: game folder and the main options, then Play.
 class Launcher final : public rex::ui::ImGuiDialog {
@@ -108,7 +109,7 @@ class Launcher final : public rex::ui::ImGuiDialog {
   bool started_ = false;
 };
 
-// In-game options, toggled with Insert.
+// In-game options, toggled with Insert or View + Menu on a controller.
 class GameMenu final : public rex::ui::ImGuiDialog {
  public:
   GameMenu(rex::ui::ImGuiDrawer* drawer, std::filesystem::path config_path,
@@ -122,12 +123,16 @@ class GameMenu final : public rex::ui::ImGuiDialog {
   std::filesystem::path config_path_;
   std::function<void()> on_close_;
   bool dirty_ = false;
+  bool focused_ = false;
 };
 
 // Small frame rate readout in the corner, shown with the show_fps setting.
 class FpsOverlay final : public rex::ui::ImGuiDialog {
  public:
   explicit FpsOverlay(rex::ui::ImGuiDrawer* drawer) : ImGuiDialog(drawer) {}
+  // Updated with the game's frames; repainting the window continuously for it presented the
+  // same frame (with FSR) a few hundred times a second.
+  bool WantsContinuousRepaint() const override { return false; }
 
  protected:
   void OnDraw(ImGuiIO& io) override;

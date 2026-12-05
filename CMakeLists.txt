@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(ProvingGroundRecomp VERSION 1.0.1 LANGUAGES C CXX)
+project(ProvingGroundRecomp VERSION 1.1.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -74,6 +74,7 @@ set(PG_SOURCES
     src/pg_spin_waits.cpp
     src/pg_input_script.cpp
     src/pg_launcher_win.cpp
+    src/pg_menu_input.cpp
     src/pg_sampler.cpp
     src/pg_timeline_hooks.cpp
     src/pg_ui.cpp

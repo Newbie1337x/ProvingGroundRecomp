@@ -1,6 +1,9 @@
 package io.github.newbie1337x.provingground;
 
+import android.content.Intent;
+import android.net.Uri;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
@@ -32,6 +35,70 @@ public class GameActivity extends SDLActivity {
             Log.e(TAG, "setenv failed", e);
         }
         super.onCreate(savedInstanceState);
+    }
+
+    private static final int REQUEST_PICK_FOLDER = 2;
+    private boolean pickAfterPermission;
+
+    /** Hands the launcher a new game folder (libmain.so, pg_ui.cpp). */
+    private static native void nativeSetGameFolder(String folder);
+
+    /** The launcher's "Change game folder" (called from the game's thread). */
+    public void chooseGameFolder() {
+        runOnUiThread(() -> {
+            if (!SetupActivity.hasAllFilesAccess()) {
+                // Reading the game by path needs "All files access"; the picker follows it.
+                pickAfterPermission = true;
+                startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:" + getPackageName())));
+                return;
+            }
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQUEST_PICK_FOLDER);
+        });
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (pickAfterPermission && SetupActivity.hasAllFilesAccess()) {
+            pickAfterPermission = false;
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQUEST_PICK_FOLDER);
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQUEST_PICK_FOLDER || resultCode != RESULT_OK || data == null) return;
+        File folder = SetupActivity.treeUriToPath(data.getData());
+        File game = folder != null ? SetupActivity.resolveGameFolder(folder) : null;
+        // The launcher checks the folder itself and says what is missing; a folder that is not
+        // on the device's storage goes to it as it is, so the launcher reports it.
+        String path = game != null ? game.getAbsolutePath()
+                : folder != null ? folder.getAbsolutePath() : "";
+        if (game != null) {
+            getSharedPreferences(SetupActivity.PREFS, MODE_PRIVATE).edit()
+                    .putString(SetupActivity.KEY_FOLDER, path).apply();
+        }
+        try {
+            nativeSetGameFolder(path);
+        } catch (UnsatisfiedLinkError e) {
+            Log.e(TAG, "nativeSetGameFolder", e);
+        }
+    }
+
+    /** Opens or closes the game's options menu (libmain.so, pg_menu_input.cpp). */
+    private static native void nativeToggleOptionsMenu();
+
+    @Override
+    public void onBackPressed() {
+        // Back opens the options menu (resolution and the other settings, and Quit) instead of
+        // leaving the game; with a controller View + Menu does the same.
+        try {
+            nativeToggleOptionsMenu();
+        } catch (UnsatisfiedLinkError e) {
+            super.onBackPressed();
+        }
     }
 
     @Override

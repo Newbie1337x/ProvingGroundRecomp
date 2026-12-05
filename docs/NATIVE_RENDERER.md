@@ -964,3 +964,219 @@ So no shader is worth replacing alone: writing the top ten by hand would take at
 off heavy frames (CPU-bound anyway) and less than 0.4 ms off the others. The GPU-side pieces
 that are large are the resolves (EDRAM model; the direct paths and owning the main pass, 3c)
 and, on the CPU side, the command processor's per-draw cost.
+
+## Native EDRAM: design (2026-11-07)
+
+Measured on a Poco F6 (Adreno 735): gameplay is GPU-bound at 720p, 27-36 ms of GPU a frame:
+the main scene (D0 base 720 + C0 base 0, pitch 16) ~10.9 ms in ~10 render pass segments,
+~48 resolves 5.6 ms, ~85 render pass begins a frame. On a tiled GPU every break stores and
+reloads the framebuffer. The render passes end at texture loads in the middle of the scene,
+at resolves, and at shared memory uploads (frame sequence of the skatepark route on PC).
+
+Goal: the game's render targets become host images of our own size and lifetime, not EDRAM
+ranges at an integer scale. Where the scale lives today (Vulkan only): ~150 uses of
+`draw_resolution_scale_x/y` in the render target cache (image sizes, transfers, dumps,
+clears), the command processor (viewport, scissor, system constants), the texture cache
+(scaled resolve buffer, resolved texture sizes), `draw_util` (viewport, resolve info) and the
+SPIR-V translator (pixel position), plus the precompiled resolve and transfer shaders, all
+integer.
+
+Steps, each testable on PC (route + screenshots) before the next:
+
+1. **Per-render-target scale.** A render target key gets its own scale (n/16, so an 80x16
+   EDRAM tile is still whole host pixels: 0.5 = 40x8, 0.75 = 60x12, 1.5 = 120x24). Only the
+   main scene's key (1280x720, the most expensive) uses a scale other than the global one;
+   draws into it get its viewport, scissor and pixel-position constants.
+2. **Resolves and transfers out of it by blit.** Resolves from that target go through the
+   direct-to-texture path with a scaled `vkCmdBlitImage`; transfers to or from targets with
+   another scale are blits instead of the EDRAM sample-mapping shaders. Anything not covered
+   falls back to rendering that target at the global scale (it is recreated).
+3. **Resolved textures at the target's scale.** The scaled resolve buffer and texture keys
+   carry the scale of the target they came from, so the post chain samples them at their own
+   size.
+4. **Fewer render pass breaks.** Texture loads found during the scene are done before the
+   next render pass where possible (the loads of a submission's first draws are already known
+   when it begins), and shared memory uploads of a frame are batched.
+
+All four steps are done (2026-11-07, below): step 1, steps 2/3, then step 4 with the rest of
+step 2 (the depth resolve). What is left on the twin path is the fallback the design allows:
+transfers between render targets with different EDRAM layouts.
+
+### Native EDRAM step 1: per-render-target scale (2026-11-07)
+
+`--native_main_pass_scale_sixteenths=N` (hot-reloadable, GPU/Native, default 16 = off; 0 is
+off too): the main scene's render targets are host images at N/16 of a guest pixel, 12 = 0.75
+(960x540), 24 = 1.5 (1920x1080). Vulkan, host render targets path only; the rest of the
+renderer keeps the global integer `draw_resolution_scale_x/y`.
+
+How it works (SDK, `patches/rexglue-sdk.patch`):
+
+- `RenderTargetKey` has a 6-bit `own_scale_sixteenths` (0 = global scale). A render target with
+  its own scale is a different render target from the one with the same EDRAM layout at the
+  global scale (its "unscaled twin"), so ownership, transfers and the update memo work as
+  before; changing the cvar makes new keys (the command processor drops the update memo and the
+  native replay entries when it changes).
+- Which keys: `RenderTargetCache::IsMainPassKey`, color at EDRAM base 0 and depth at 720, pitch
+  16 tiles (1280), 1x, 32bpp, measured on the skatepark route. A draw gets the scale only if all
+  its bound render targets can have it (one framebuffer size); a resolve clear decides per key.
+  `IsOwnScaleSupported` (Vulkan only, the D3D12 backend never scales) checks the size limits
+  and that the format can be copied between scales.
+- Draws into it: image and framebuffer sizes use the key's scale; the viewport is computed in
+  guest pixels (`GetHostViewportInfo` with scale 1) and multiplied by N/16 in
+  `UpdateDynamicState`, the scissor is rounded to host pixels, depth bias slope uses N/16, the
+  point size system constant uses the guest-pixel viewport, and `ps_param_gen` (pixel position)
+  gets a pixel shader modification `pixel_position_scale_sixteenths` (multiplied by 16/N; the
+  scale is predicted from the registers before the update, `PredictDrawOwnScaleSixteenths`).
+- Everything that reads or copies a render target with its own scale goes through its unscaled
+  twin: resolves (direct-to-texture and through the EDRAM buffer dumps) first copy the source
+  rectangle into the twin and read the twin; transfers from it read the twin; transfers into it
+  are made into the twin (the usual EDRAM transfer shaders) and then copied into it; resolve
+  clears clear the scaled rectangle. Color is copied with `vkCmdBlitImage` (linear). Depth /
+  stencil by a small draw (fetch depth and stencil, write `FragDepth` and `FragStencilRefEXT`),
+  because this AMD driver has no blit for D32_SFLOAT_S8_UINT; without
+  VK_EXT_shader_stencil_export, depth is not scaled and so draws with depth stay at the global
+  scale.
+
+Route results (PC, 720p internal, 1080p window; screenshots at 30/38/46 s compared with a run
+with the cvar off): at 12 and 24 the image is complete, no missing geometry, character outline
+and post effects aligned. At 0.75 it is softer as expected; at 1.5 it is no sharper than 1x (a bit
+softer, from the linear 1.5 -> 1 copy), because the post chain still gets the scene resolved to
+1x (step 3). About 10 copies a heavy
+frame between the scaled targets and their twins (color resolves, one depth copy, one copy
+into the scaled color after a transfer).
+
+GPU timing (`--vulkan_gpu_timing=true`, the two gameplay windows of the route, ms):
+
+| N | main scene (D0 720 + C0 0) | full-screen C0 0 | resolves | all frames | 1500+ draw frames (GPU busy) |
+|---|---|---|---|---|---|
+| 16 (off) | 0.58 / 0.64 | 0.08 / 0.10 | 0.28 / 0.28 | 2.53 / 2.89 | 2.95 / 2.76 |
+| 12 (0.75) | 0.49 / 0.54 | 0.06 / 0.07 | 0.31 / 0.32 | 2.55 / 2.85 | 2.90 / 2.72 |
+| 24 (1.5) | 0.90 / 0.89 | 0.15 / 0.17 | 0.35 / 0.35 | 2.88 / 3.05 | 3.78 / 3.54 |
+
+On this desktop GPU the main scene is ~0.6 ms of ~2.8 ms and not mostly fill-bound (0.56x the
+pixels cost 0.84x the time), so 0.75 saves ~0.1 ms and the copies to the twins eat part of it
+(resolves +0.03-0.04 ms). The phone, where the main scene is ~10.9 ms of 27-36 ms at 720p, is
+where it should pay; not measured there yet (PC only for this step).
+
+Limits and open points: memexport from pixel shaders into a scaled target is not handled (once
+per guest pixel only holds at integer scales); the cvar was tested from the command line, not
+changed during a run; the first route run of the session ended at 19 s with an access violation
+inside ProvingGround.exe at startup (the unreproduced startup AV seen before, cvar off), every
+later run was complete. Next: step 2/3, resolves straight from the scaled target into textures
+at its scale, so 1.5 shows its detail and the twin copies go away.
+
+### Native EDRAM steps 2/3: resolves at the target's own scale (2026-11-07)
+
+With `native_main_pass_scale_sixteenths`, the main scene's 8888 resolves into textures the game
+samples (the direct-to-texture ones, `gpu_resolve_direct_texture`) now go straight from the
+scaled render target into a texture at the same scale, with no copy into the unscaled twin.
+The post chain and the swap sample that texture, so 1.5 now shows its detail. Hot-reloadable
+`--native_resolve_own_scale` (GPU/Native, default true) turns it off (back to the twin copy).
+
+How it works (SDK):
+
+- `TextureKey` has a 6-bit `own_scale_sixteenths` (a different texture from the guest-size
+  one, host size N/16 of the guest size, in `CreateTexture` and `FindOrCreateTexture`'s
+  size limits).
+- The resolve (`VulkanRenderTargetCache::TryResolveDirectlyToTexture`, color, owner render
+  target with its own scale, global scale 1) needs the guest-size texture learned as before
+  (it may be outdated, it is not written), then copies the rectangle at the target's scale
+  into the texture at that scale: `ResolveDirectlyToOwnScaleTexture` (`vkCmdCopyImage`), or,
+  with the red/blue swap the main scene's resolves all have (`copy_dest_swap`),
+  `ResolveThroughBufferToTexture` with the own scale (image to buffer, the swap compute pass,
+  buffer to image). The range is then invalidated except for that texture, as the other direct
+  resolves do, and `TextureCache::SetOwnScaleBase` records the address.
+- `FindOrCreateTexture` for a guest key at such an address returns the texture at its own
+  scale while it is current (not memoized, since only its current state decides). Once
+  something else writes the range (a usual resolve, a CPU write) it is outdated, and the
+  guest-size texture is used (loaded from memory as before) until the next resolve straight
+  from the target. A change of address/scale bumps the lookup generation (memo and native
+  replays) and resets the bindings. The swap scales its size by N/16. Textures at an own scale
+  are never loaded from memory and never learned as direct-resolve targets.
+- Depth resolves (the shadow maps are not scaled; the depth of the main scene is resolved once
+  a frame into a float24 texture) still go through the twin.
+
+Route results (PC, same route, screenshots at 30/38/46 s): at 24 the scene is clearly sharper
+than at 16 (it was a bit softer before), colors right (the swap), character outline aligned; at
+12 it is softer as expected. Per heavy frame at 24: 8 resolves at the own scale (07656000 x5,
+085EC000 x2, 09268000, all 1280x720 with the swap), and 7 color copies + 2 depth copies left
+between the scaled targets and their twins, all transfers when other render targets take the
+EDRAM over (shadow map clears at base 0, the 1x1 pitch-1 target, a color target over the depth)
+and the depth resolve.
+
+GPU timing (`--vulkan_gpu_timing=true` only, the two gameplay windows, ms; same columns as
+step 1):
+
+| N | main scene | full-screen C0 0 | resolves | all frames | 1500+ draw frames (GPU busy) |
+|---|---|---|---|---|---|
+| 16 (off) | 0.59 / 0.61 | 0.08 / 0.10 | 0.28 / 0.27 | 2.53 / 2.73 | 2.94 / 2.80 |
+| 12 (0.75) | 0.51 / 0.50 | 0.06 / 0.07 | 0.22 / 0.20 | 2.54 / 2.62 | 2.60 / 2.44 |
+| 24 (1.5) | 0.94 / 0.93 | 0.16 / 0.18 | 0.51 / 0.48 | 3.09 / 3.19 | 4.13 / 3.78 |
+
+At 0.75 the resolves are now cheaper than at 1x (no twin copy, fewer pixels): heavy frames
+2.60/2.44 against 2.94/2.80 off (step 1: 2.90/2.72). At 1.5 the resolves cost more (the buffer
+round trip of the swap at 2.25x the pixels) and the post effects sample bigger textures:
+heavy frames 4.13/3.78 against 3.78/3.54 in step 1, the price of the detail. A swap done in a
+copy shader instead of the buffer round trip would cut part of it.
+
+Limits: depth resolves and resolves with a global draw resolution scale still go through the
+twin; memory written only into the own-scale texture is stale for the CPU, as with the other
+direct resolves (a load from memory over the range blocks the address). Next (step 4): fewer
+render pass breaks (~40 a frame).
+
+### Native EDRAM step 4 and the rest of step 2 (2026-11-07)
+
+**Texture loads before the render pass** (`--native_hoist_texture_loads`, GPU/Native, default
+true, hot-reloadable). A texture load met inside a render pass (a compute dispatch, which used
+to end the pass) is recorded on its own and spliced into the command stream just before that
+render pass began (`VulkanCommandProcessor::BeginHoistBeforeRenderPass` /
+`EndHoistBeforeRenderPass`, `DeferredCommandBuffer::InsertAt`; the barriers, the compute
+pipeline binding and `deferred_command_buffer()` go to the side stream meanwhile). It is safe
+because inside an unbroken render pass nothing has written shared memory (an upload or a GPU
+write ends the pass with its barrier), checked as: render pass open, no barriers pending,
+shared memory in plain read use (`VulkanSharedMemory::IsReadWithoutBarrier`), the texture not
+sampled by a draw of this render pass (`VulkanTexture::sampled_render_pass_serial`) and not a
+scaled-resolve texture. The texture is also moved to the sampled layout there, so the draw needs
+no barrier. Shared memory uploads were already batched at the submission start
+(`shared_memory_upload_at_submission_start`: 650-800 KB a heavy frame at the start, 30-50 KB in
+order).
+
+**Depth resolve straight into textures.** The main scene's depth is kD24S8 (unorm24, host
+D32_SFLOAT_S8_UINT on this AMD GPU) and is sampled as `k_24_8` (R32_SFLOAT, the unorm24 of the
+word), so it never took the direct path, which only knew float24 depth into `k_24_8_FLOAT`. The
+buffer pass of `ResolveThroughBufferToTexture` now has modes for float24 depth read as
+`k_24_8`, unorm24 depth kept as float32 (rounded to 24 bits) and D24_UNORM words; `k_24_8`
+textures are learned as direct targets. With `native_main_pass_scale_sixteenths` the depth
+resolve goes into a texture at the target's scale like the color ones; at 1x it is a direct
+resolve now too (no shared memory write and texture load each frame).
+
+Per heavy frame at 24 the scaled targets now resolve straight into textures (8 color, 1
+depth); left on the twin path: 7 color copies and 1 depth copy, all transfers between render
+targets with other EDRAM layouts (the shadow-map pass over EDRAM 0/720, a depth-only clear
+target over the color, the 1x1 pitch-1 target), which need the EDRAM sample-mapping shaders.
+
+Route (PC, `--vulkan_gpu_timing=true` only, the two gameplay windows, ms; render pass begins
+per 1500+ draw frame / of them ended by image barriers / by buffer-only barriers):
+
+| run | all frames | 1500+ draw frames (GPU busy) | resolves | render passes |
+|---|---|---|---|---|
+| 16, steps 2/3 | 2.53 / 2.73 | 2.94 / 2.80 | 0.28 / 0.27 | 38.4 / 25.8 / 5.1, 38.6 / 25.6 / 6.6 |
+| 16, hoist off | 2.39 / 2.56 | 2.78 / 2.63 | 0.28 / 0.26 | 40.9 / 28.0 / 4.8, 38.2 / 25.5 / 6.7 |
+| 16 | 2.42 / 2.59 | 2.78 / 2.62 | 0.27 / 0.26 | 37.6 / 27.1 / 2.6, 34.8 / 25.5 / 3.2 |
+| 12, steps 2/3 | 2.54 / 2.62 | 2.60 / 2.44 | 0.22 / 0.20 | 40.3 / 28.8 / 4.9, 36.4 / 26.2 / 5.4 |
+| 12 | 2.39 / 2.62 | 2.41 / 2.28 | 0.20 / 0.19 | 38.1 / 28.8 / 2.5, 36.0 / 27.9 / 2.9 |
+| 24, steps 2/3 | 3.09 / 3.19 | 4.13 / 3.78 | 0.51 / 0.48 | 42.6 / 30.1 / 5.4, 40.5 / 29.4 / 5.9 |
+| 24 | 2.79 / 3.02 | 4.01 / 3.70 | 0.48 / 0.47 | 38.7 / 28.8 / 3.0, 38.2 / 29.1 / 3.5 |
+
+The hoisting takes 2-4 render pass breaks a heavy frame (about half of the buffer-only ones);
+on this desktop GPU that costs nothing measurable (16: 2.78/2.63 off, 2.78/2.62 on), the
+gain is for tiled GPUs (each break stores and reloads the framebuffer), not measured on the
+phone (PC only). The direct depth resolve and steps 2/3 together: 1x heavy frames
+2.94/2.80 -> 2.78/2.62, 0.75 2.41/2.28, 1.5 4.01/3.70. The frame sequence log showed 121 of
+152 texture loads hoisted in two heavy frames. Screenshots at 30/38/46 s at 16 and 24: complete,
+depth effects (fog on the buildings, outlines) as before.
+
+What stays: the ~29 image-barrier breaks a heavy frame are the game's own resolves and
+render target switches (one pass per post effect, each sampling the previous one), not
+removable without merging passes; one run of this batch ended at ~20 s at startup with the
+known guest access violation (read of guest 0x00000008, cvar 16), the rerun was complete.

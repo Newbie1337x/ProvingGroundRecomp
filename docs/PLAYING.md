@@ -16,6 +16,35 @@ If you put the extracted game in a folder named `game` next to the executable, t
 finds it by itself. To skip the launcher on later starts, turn off **Show this window at
 startup**; start with `--launcher` to bring it back. Closing the launcher saves its settings.
 
+### Linux and Steam Deck (work in progress)
+
+The Linux build has not been tested on real hardware yet. On a Steam
+Deck:
+
+1. In desktop mode, extract the game into a folder named `game` next to `ProvingGround`, so the
+   launcher finds it without the folder dialog. Browse... uses `kdialog` (included in the Deck's
+   desktop mode) or `zenity`.
+2. Start `./ProvingGround` once in desktop mode, check the options and press **Play**.
+3. In Steam, **Add a Non-Steam Game** and pick `ProvingGround` to play it in game mode.
+
+### Windows handhelds (ROG Xbox Ally and similar)
+
+Not tested on a handheld yet. What to expect on a ROG Xbox Ally / Ally X:
+
+- Put the extracted game in a folder named `game` next to `ProvingGround.exe`, so the launcher
+  finds it without the folder dialog or typing a path.
+- The launcher can be used with the built-in controller (D-pad or stick to move, A to change a
+  setting, B to close a list, Start to play) or with the touch screen.
+- In game, press **View + Menu** together (Back + Start on older controllers) to open the
+  options menu. Move with the D-pad or left stick, change a setting with A, close a list with
+  B, and press Menu (Start) or choose Resume to return to the game. While the menu is open the game doesn't see the controller.
+- Suggested settings for the 1080p 120 Hz screen: Resolution 1920 x 1080 or 1280 x 720, Effects
+  and HUD 1x, Sharpness about 50%, and a frame rate of 40 or 60 FPS (both divide 120 Hz evenly).
+  Effects and HUD on Automatic picks 2x at 1080p, which renders them at 1440p and costs GPU time
+  the small screen can't show.
+- FSR 3/4 are turned off in this version (see below), so nothing here depends on FSR 4, which
+  needs a Radeon RX 9000 GPU.
+
 ## Options
 
 | Option | |
@@ -24,24 +53,24 @@ startup**; start with `--launcher` to bring it back. Closing the launcher saves 
 | Display mode | Fullscreen or windowed. **F11** switches while playing. |
 | Monitor | With more than one monitor: the one the game opens on. |
 | Frame rate | 30 FPS keeps the original console pacing. 60 and above run the game faster than the console could; cutscenes still play at their original speed. |
-| Renderer | Vulkan (main, fastest) or Direct3D 12 (Windows; the one with FSR 4). Changing it in the Insert menu applies on the next start. |
-| Internal resolution | What the game renders at. 720p is the original. 1440p and 4K render at 2x and 3x; 1080p renders at 1440p. |
+| Renderer | Vulkan (main, fastest) or Direct3D 12 (Windows). Changing it in the Insert menu applies on the next start. |
+| Resolution | What the 3D scene renders at: your screen's resolutions are listed, 1280 x 720 is the original. The game's image is 16:9 and fits inside the chosen size. With Vulkan it changes at once in the Insert menu; with Direct3D 12 it follows Effects and HUD. |
+| Effects and HUD | What the effects (bloom, blur, the final image) and the HUD render at: 1x (720p), 2x (1440p), 3x (4K), or Automatic, the smallest one that holds the resolution (so it never throws away detail). Lower is faster. Applies on the next start. |
 | Texture filtering | Anisotropic filtering, Off to 16x (4x by default): keeps the ground and ramps sharp into the distance. |
-| Anti-aliasing | Off, FXAA, or AMD FSR AA (FSR 3.1 with Vulkan, FSR 4 with Direct3D 12). FSR AA also takes the internal resolution to your screen. |
-| FSR version | In the Insert menu, with Direct3D 12 and FSR 4 AA: the FSR versions AMD's runtime offers on your GPU (for example 4.1.2, 3.1.5, 2.3.4). Newest is the default. |
-| Sharpness | With FSR AA: its sharpening, applied immediately. Lower it if small text looks uneven. |
+| Anti-aliasing | Off or FXAA. |
+| Sharpness | AMD FSR 1 sharpening of the final image, Off by default. When the game's image is smaller than the window (Effects and HUD below your screen), FSR 1 upscales it, also with sharpening Off (builds with FidelityFX). Applies at once. |
 | Button icons | Automatic, Xbox or PlayStation. See Controls. |
 | Show FPS counter | A small counter in the top-right corner. |
 
-Press **Insert** in game for the options menu. Renderer, resolution,
-anti-aliasing, FSR version and button icons apply on the next start; texture filtering and
-sharpness apply at once.
+Press **Insert** in game, or **View + Menu** (Back + Start) together on a controller, for the
+options menu. Renderer, effects and HUD, anti-aliasing and button
+icons apply on the next start; resolution, texture filtering and sharpness apply at once. Its
+**Performance** tab lists the shortcuts the native renderer takes (all on by default); turning
+one off shows whether it causes a glitch you see. They reset when the game closes.
 
-About FSR: FSR 4 exists for Direct3D 12 only. With the Direct3D 12 renderer the game uses AMD's
-FSR 4 runtime, which picks the newest FSR the GPU driver supports: FSR 4.1 on Radeon RX 9000
-and 7000 cards (FSR 4.1.2 also ran on an RX 6700 XT with a current driver), FSR 3.1 otherwise.
-The game's renderer has no motion vectors or camera jitter to give FSR, so it rebuilds each
-frame on its own, without the temporal detail it adds in PC games.
+About AMD FSR 3 and 4: they are turned off in this version (the Sharpness slider is FSR 1). It ran on the finished image, which the game had
+already scaled to the effects and HUD size, so it cost GPU time and the picture looked the same.
+It will come back once it scales the 3D scene itself.
 
 ## Controls
 

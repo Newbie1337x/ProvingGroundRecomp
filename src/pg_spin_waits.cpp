@@ -38,17 +38,6 @@ REXCVAR_DEFINE_BOOL(sleep_in_spin_waits,
                     "Sleep instead of spinning while the game's main and render threads wait "
                     "for each other (keeps phones cooler)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
-REXCVAR_DEFINE_BOOL(swap_waits_for_new_frame,
-#if REX_PLATFORM_ANDROID
-                    true,
-#else
-                    false,
-#endif
-                    "Perf",
-                    "After a swap, the render thread waits for the main loop's next frame "
-                    "instead of drawing the last one again (when the main loop is slower than "
-                    "the render thread, the repeated frames took CPU and GPU time from it)")
-    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(android_performance_hints, true, "Perf",
                     "On Android, report the game logic's frame work to the system (ADPF "
                     "performance hint session for the main loop and render threads) so it "
@@ -62,7 +51,6 @@ REXCVAR_DEFINE_BOOL(log_frame_stats, false, "Perf",
 namespace {
 
 // Return addresses of the two calls made by the waits (set in ctx.lr before the call).
-constexpr uint32_t kMainLoopHandOverCall = 0x8247E368;  // sub_824852F8 from sub_8247E318
 constexpr uint32_t kSwapTickWaitCall = 0x824854A4;      // sub_8234BE18 in sub_824853A8's loop
 // Presentation interval of the main loop; the hand-over spin follows the call only when it is 0.
 constexpr uint32_t kMainLoopIntervalAddress = 0x82C3CAD0;
@@ -93,10 +81,6 @@ uint64_t LoadU64(const uint8_t* base, uint32_t address) {
 std::atomic<int64_t> hand_over_wait_ns{0};
 std::atomic<int64_t> tick_wait_ns{0};
 std::atomic<uint32_t> main_loop_frames{0};
-// Main loop frames handed to the render thread since start (never reset).
-std::atomic<uint64_t> main_loop_frame_count{0};
-// Sum of the engine's frame time over those frames (seconds), written by the main loop.
-std::atomic<double> main_loop_engine_time{0.0};
 
 // Waits until done() is true, or up to kMaxWait.
 template <typename Done>
@@ -181,46 +165,14 @@ PerformanceHints performance_hints;
 
 namespace pg {
 
-// Called after each swap. Without a frame rate limit the render thread presented the main
-// loop's last frame again whenever the main loop was slower: on a phone the counter showed
-// 80-100 FPS while the game logic ran at 20-30 Hz, and the repeated frames competed with it for
-// the CPU and GPU. Waits (sleeping) until the main loop hands over its next frame, for at most
-// twice its recent frame time, so loading screens, which the render thread animates without
-// the main loop, keep moving.
-void WaitForNewMainLoopFrame() {
-  // last_count: the main loop frames counted when the render thread started its last frame.
-  static uint64_t last_count = 0;
-  static Clock::time_point last_new_frame = Clock::now();
-  static double frame_interval_s = 1.0 / 30.0;
-#if REX_PLATFORM_ANDROID
-  static const bool render_thread_set = (performance_hints.SetRenderThread(), true);
-  (void)render_thread_set;
-#endif
-  uint64_t count = main_loop_frame_count.load(std::memory_order_acquire);
-  if (count == last_count && REXCVAR_GET(swap_waits_for_new_frame) &&
-      Clock::now() - last_new_frame < std::chrono::milliseconds(250)) {
-    // No new frame since the last one started: wait for it instead of drawing that one again.
-    const auto deadline = last_new_frame + std::chrono::duration_cast<Clock::duration>(
-                                               std::chrono::duration<double>(2.0 * frame_interval_s));
-    while ((count = main_loop_frame_count.load(std::memory_order_acquire)) == last_count &&
-           Clock::now() < deadline) {
-      std::this_thread::sleep_for(std::chrono::microseconds(200));
-    }
-  }
-  if (count != last_count) {
-    const auto now = Clock::now();
-    const double since = std::chrono::duration<double>(now - last_new_frame).count();
-    frame_interval_s =
-        std::clamp(0.8 * frame_interval_s + 0.2 * since / double(count - last_count), 0.002, 0.1);
-    last_count = count;
-    last_new_frame = now;
-  }
-}
-
 // Called after each swap: every 5 seconds logs the frame time distribution, how long the two
 // frame threads waited for each other, and the engine's own frame time against the real one
 // (below 100% the game runs slower than real time).
 void LogFrameStats(const uint8_t* base) {
+#if REX_PLATFORM_ANDROID
+  static const bool render_thread_set = (performance_hints.SetRenderThread(), true);
+  (void)render_thread_set;
+#endif
   if (!REXCVAR_GET(log_frame_stats)) return;
   static Clock::time_point window_start = Clock::now();
   static Clock::time_point last_frame = window_start;
@@ -257,45 +209,30 @@ void LogFrameStats(const uint8_t* base) {
   window_start = now;
 }
 
-uint32_t EngineTimeMillis() {
-  return uint32_t(main_loop_engine_time.load(std::memory_order_relaxed) * 1000.0);
-}
-
-}  // namespace pg
-
-extern "C" void __imp__sub_824852F8(PPCContext& __restrict ctx, uint8_t* base);
-extern "C" void sub_824852F8(PPCContext& __restrict ctx, uint8_t* base) {
-  const bool from_main_loop = uint32_t(ctx.lr) == kMainLoopHandOverCall;
-  __imp__sub_824852F8(ctx, base);
+// After the main loop's hand-over of a frame (the sub_824852F8 hook in pg_frame_pacing.cpp).
+void AfterMainLoopHandOver(const uint8_t* base, uint32_t hand_over) {
+  main_loop_frames.fetch_add(1, std::memory_order_relaxed);
   // End of the main loop's last wait for the render thread: its work since then is this frame's.
   static thread_local Clock::time_point work_start{};
-  if (from_main_loop) {
-    main_loop_engine_time.store(main_loop_engine_time.load(std::memory_order_relaxed) +
-                                    LoadGuestFloat(base, kFrameDeltaAddress),
-                                std::memory_order_relaxed);
-    main_loop_frames.fetch_add(1, std::memory_order_relaxed);
-    main_loop_frame_count.fetch_add(1, std::memory_order_release);
 #if REX_PLATFORM_ANDROID
-    const auto now = Clock::now();
-    if (work_start == Clock::time_point{}) {
-      performance_hints.SetMainThread();
-    } else {
-      performance_hints.ReportMainLoopWork(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(now - work_start).count());
-    }
-    work_start = now;
-#endif
+  const auto now = Clock::now();
+  if (work_start == Clock::time_point{}) {
+    performance_hints.SetMainThread();
+  } else {
+    performance_hints.ReportMainLoopWork(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now - work_start).count());
   }
-  if (!from_main_loop || !REXCVAR_GET(sleep_in_spin_waits) ||
-      LoadU32(base, kMainLoopIntervalAddress) != 0) {
+  work_start = now;
+#endif
+  if (!REXCVAR_GET(sleep_in_spin_waits) || LoadU32(base, kMainLoopIntervalAddress) != 0) {
     return;
   }
-  // r28 (callee-saved) holds the main loop's argument.
-  const uint32_t hand_over = ctx.r28.u32;
   WaitFor([&] { return LoadU32(base, hand_over + 24) != LoadU32(base, hand_over + 20); },
           hand_over_wait_ns);
   work_start = Clock::now();
 }
+
+}  // namespace pg
 
 extern "C" void __imp__sub_8234BE18(PPCContext& __restrict ctx, uint8_t* base);
 extern "C" void sub_8234BE18(PPCContext& __restrict ctx, uint8_t* base) {

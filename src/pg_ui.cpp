@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <unordered_map>
 #include <vector>
@@ -27,14 +28,30 @@
 #include <shellapi.h>
 #endif
 
+#include <SDL3/SDL.h>
+
+#if REX_PLATFORM_ANDROID
+#include <jni.h>
+#include <mutex>
+#include <optional>
+#include <utility>
+#endif
+
 #include "pg_frame_pacing.h"
+#include "pg_menu_input.h"
 
 REXCVAR_DEFINE_STRING(render_resolution, "720p", "Video",
-                      "Internal rendering resolution. The game renders at 1280x720 and only "
-                      "integer scales are possible: 720p (1x), 1440p (2x), 4k (3x). 1080p "
-                      "renders at 1440p and is scaled down to the window. Overridden by "
-                      "resolution_scale when that is set.")
-    .allowed({"720p", "1080p", "1440p", "4k"})
+                      "Resolution of the 3D scene, WIDTHxHEIGHT (for example 1920x1080; the older "
+                      "720p, 1080p, 1440p and 4k also work). The game's 16:9 image is rendered at "
+                      "the largest size that fits, in steps of 1/16 of 720p (Vulkan; Direct3D 12 "
+                      "uses the effects scale). Changes in the options menu apply at once. "
+                      "Overridden by native_main_pass_scale_sixteenths when that is set.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(effects_resolution, "auto", "Video",
+                      "Scale of the effects (bloom, blur, final image) and the HUD, in multiples "
+                      "of 720p: 1, 2, 3, or auto (the smallest one that holds render_resolution). "
+                      "Takes effect after a restart. Overridden by resolution_scale when that is set.")
+    .allowed({"auto", "1", "2", "3"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(language, "auto", "General",
                       "Game language: auto (the system's, when the game has it, else English), en, "
@@ -42,16 +59,16 @@ REXCVAR_DEFINE_STRING(language, "auto", "General",
     .allowed({"auto", "en", "fr", "de", "it", "es"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(renderer, "vulkan", "Video",
-                      "Renderer: vulkan or d3d12 (Windows builds with Direct3D 12). The upscaler "
-                      "is AMD FSR 3.1 on Vulkan and AMD FSR 4 on Direct3D 12.")
+                      "Renderer: vulkan or d3d12 (Windows builds with Direct3D 12).")
     .allowed({"vulkan", "d3d12"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(upscaler, "off", "Video",
                       "How the rendered image is scaled to the screen: off (bilinear) or fsr (AMD "
-                      "FSR: 3.1 with the Vulkan renderer, 4 with Direct3D 12)")
+                      "FSR; turned off in this version, fsr is ignored)")
     .allowed({"off", "fsr"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-REXCVAR_DEFINE_INT32(sharpness, 30, "Video", "Upscaler sharpness, 0 to 100").range(0, 100);
+REXCVAR_DEFINE_INT32(sharpness, 0, "Video",
+                     "Sharpening (AMD FSR 1), 0 (off) to 100").range(0, 100);
 REXCVAR_DEFINE_BOOL(show_fps, false, "Video", "Show a frame rate counter in the corner");
 REXCVAR_DEFINE_BOOL(show_launcher, true, "General",
                     "Show the launcher at startup; it also appears when the game folder is not "
@@ -66,8 +83,8 @@ constexpr uintmax_t kExpectedXexSize = 10366976;
 constexpr uint64_t kExpectedXexHash = 0xa02344935b47f717ull;
 
 // Settings written to the config file, in this order.
-constexpr std::array<const char*, 15> kSavedSettings = {
-    "game_data_root",    "renderer",         "render_resolution", "upscaler",
+constexpr std::array<const char*, 16> kSavedSettings = {
+    "game_data_root",    "renderer",         "render_resolution", "effects_resolution", "upscaler",
     "d3d12_fsr_version", "sharpness",        "anisotropic_override", "fullscreen",
     "monitor",           "frame_rate_limit", "swap_post_effect",  "button_prompts",
     "language",          "show_fps",         "show_launcher",
@@ -126,17 +143,93 @@ bool D3D12Available() {
 
 bool UsingD3D12() { return REXCVAR_GET(renderer) == "d3d12" && D3D12Available(); }
 
-bool FsrAvailable() { return Fsr3Available() && (!UsingD3D12() || Fsr4RuntimePresent()); }
+// FSR is turned off until it scales the 3D pass itself: the presenter runs it on the finished image,
+// already stretched to the effects and HUD size, so it cost GPU time and the picture looked the
+// same. With this false it is not offered and a saved upscaler = fsr is ignored.
+constexpr bool kFsrOffered = false;
 
-bool FsrEnabled() { return REXCVAR_GET(upscaler) == "fsr" && FsrAvailable(); }
+bool FsrAvailable() {
+  return kFsrOffered && Fsr3Available() && (!UsingD3D12() || Fsr4RuntimePresent());
+}
 
+int32_t RenderResolutionScale();
+// resolution_scale the running game was started with (it cannot change while it runs).
+int32_t g_running_scale = 0;
+
+// FSR gets the game's final image, which is 720p times the effects and HUD scale. Without motion
+// vectors or jitter it adds nothing at 1:1 (the image looked the same with it off) and still cost
+// over a millisecond a frame, so it is only offered when that image is smaller than the screen.
+// The scale is the running one in game, else the setting.
+bool FsrUseful(int32_t scale) { return uint32_t(720 * scale) < DisplayHeight(); }
+bool FsrUseful() { return FsrUseful(g_running_scale ? g_running_scale : RenderResolutionScale()); }
+
+bool FsrEnabled() { return REXCVAR_GET(upscaler) == "fsr" && FsrAvailable() && FsrUseful(); }
+
+// render_resolution as width and height: WIDTHxHEIGHT, or one of the older names.
+std::pair<int, int> RenderResolutionSize(const std::string& value) {
+  if (value == "1080p") return {1920, 1080};
+  if (value == "1440p") return {2560, 1440};
+  if (value == "4k") return {3840, 2160};
+  int width = 0, height = 0;
+  if (std::sscanf(value.c_str(), "%dx%d", &width, &height) == 2 && width >= 320 && height >= 180) {
+    return {width, height};
+  }
+  return {1280, 720};
+}
+
+// The game renders 16:9 at 1280x720: the factor that fits it into the chosen size.
+double RenderResolutionFactor() {
+  const auto [width, height] = RenderResolutionSize(REXCVAR_GET(render_resolution));
+  return std::min(double(width) / 1280.0, double(height) / 720.0);
+}
+
+// The SDK's whole-number EDRAM scale (resolution_scale) for the effects and the HUD: the setting,
+// or the smallest one that holds the 3D resolution. Rounding to the nearest one put a 3D scene
+// between 720p and 1080p (900p, 768p...) into a 720p final image, which was then stretched to the
+// screen and looked blurry (#2).
 int32_t RenderResolutionScale() {
-  const std::string resolution = REXCVAR_GET(render_resolution);
-  return resolution == "4k" ? 3 : resolution == "1440p" || resolution == "1080p" ? 2 : 1;
+  const std::string effects = REXCVAR_GET(effects_resolution);
+  if (effects == "1" || effects == "2" || effects == "3") return effects[0] - '0';
+  return std::clamp(int32_t(std::ceil(RenderResolutionFactor() - 0.01)), 1, 3);
+}
+
+// Whether this file sets native_main_pass_scale_sixteenths from render_resolution (false when it
+// was set by hand).
+bool g_main_pass_from_resolution = false;
+
+// The 3D scene at the chosen size (native_main_pass_scale_sixteenths, Vulkan only), next to the
+// given whole-number scale; 16 when it is the same size as that scale.
+uint32_t MainPassScaleSixteenths(int32_t scale) {
+  if (UsingD3D12()) return 16;
+  const uint32_t sixteenths =
+      uint32_t(std::clamp(std::lround(RenderResolutionFactor() * 16.0), 4l, 63l));
+  return sixteenths == uint32_t(scale) * 16 ? 16 : sixteenths;
+}
+
+// While the game runs: the 3D scene follows render_resolution at once (the SDK rebuilds its
+// render targets at the new size on the next draw).
+void ApplyResolutionLive() {
+  if (!g_main_pass_from_resolution || !g_running_scale) return;
+  const uint32_t main_pass = MainPassScaleSixteenths(g_running_scale);
+  rex::cvar::SetFlagByName("native_main_pass_scale_sixteenths", std::to_string(main_pass));
+  REXLOG_INFO("Resolution {}: 3D scene at {}p", REXCVAR_GET(render_resolution),
+              720 * (main_pass == 16 ? uint32_t(g_running_scale) * 16 : main_pass) / 16);
 }
 
 // FSR's sharpness parameter: stops of reduction, 0 is the sharpest.
 double FsrSharpnessReduction() { return 2.0 * (1.0 - REXCVAR_GET(sharpness) / 100.0); }
+
+// The sharpness slider without FSR 3/4: the presenter's AMD FSR 1, which upscales with EASU and
+// sharpens with RCAS when the game's image is smaller than the window, and sharpens with CAS at
+// the same size. Builds without FidelityFX have no FSR 1.
+bool SharpeningAvailable() {
+#if defined(REX_HAS_FFX_SPATIAL)
+  return true;
+#else
+  return false;
+#endif
+}
+bool SharpeningEnabled() { return SharpeningAvailable() && REXCVAR_GET(sharpness) > 0; }
 
 std::string TomlString(const std::string& value) {
   // Literal strings keep Windows backslashes as they are.
@@ -145,6 +238,10 @@ std::string TomlString(const std::string& value) {
   }
   std::string out = "\"";
   for (char c : value) {
+    if (c == '\n') {
+      out += "\\n";
+      continue;
+    }
     if (c == '\\' || c == '"') out += '\\';
     out += c;
   }
@@ -239,9 +336,10 @@ bool HasXex(const std::filesystem::path& folder) {
 // The child with the name in any case, as the game looks its files up.
 std::filesystem::path FindChild(const std::filesystem::path& folder, std::string_view name) {
   std::error_code ec;
-  for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
-    if (rex::string::utf8_equal_case(rex::path_to_utf8(entry.path().filename()), name)) {
-      return entry.path();
+  for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end;
+       it.increment(ec)) {
+    if (rex::string::utf8_equal_case(rex::path_to_utf8(it->path().filename()), name)) {
+      return it->path();
     }
   }
   return {};
@@ -263,6 +361,8 @@ bool HasGameData(const std::filesystem::path& folder) {
 void SaveSettings(const std::filesystem::path& config_path) {
   // Keep any other lines the user added, replacing only the settings written here.
   std::vector<std::string> kept;
+  // The lines of settings written here, for those given only on the command line.
+  std::map<std::string, std::string> old_lines;
   {
     std::ifstream in(config_path);
     std::string line;
@@ -276,6 +376,7 @@ void SaveSettings(const std::filesystem::path& config_path) {
                             kSavedSettings.end() &&
                             (rex::cvar::GetFlagInfo(key) || g_staged.contains(key)) ||
                         (IsKeyboardSetting(key) && rex::cvar::GetFlagInfo(key));
+      if (ours) old_lines[key] = line;
       if (!ours && line.rfind("# Proving Ground settings", 0) != 0) kept.push_back(line);
     }
   }
@@ -293,12 +394,26 @@ void SaveSettings(const std::filesystem::path& config_path) {
       }
       continue;
     }
+    if (info->source == rex::cvar::Source::kCommandLine) {
+      // Not the user's choice: keep what the file had.
+      if (const auto old = old_lines.find(name); old != old_lines.end()) {
+        out << old->second << "\n";
+      }
+      continue;
+    }
     const std::string value = rex::cvar::GetFlagByName(name);
     out << name << " = "
         << (info->type == rex::cvar::FlagType::String ? TomlString(value) : value) << "\n";
   }
   for (const auto& entry : rex::cvar::GetRegistry()) {
     if (!IsKeyboardSetting(entry.name)) continue;
+    const auto* info = rex::cvar::GetFlagInfo(entry.name);
+    if (info && info->source == rex::cvar::Source::kCommandLine) {
+      if (const auto old = old_lines.find(entry.name); old != old_lines.end()) {
+        out << old->second << "\n";
+      }
+      continue;
+    }
     const std::string value = entry.getter();
     if (value == entry.default_value) continue;
     out << entry.name << " = "
@@ -322,11 +437,25 @@ void ApplyStartupSettings() {
   }
   ApplyFrameRateLimit();
   ApplyUpscaler();
-  if (rex::cvar::HasNonDefaultValue("resolution_scale")) return;
+  if (rex::cvar::HasNonDefaultValue("resolution_scale")) {
+    g_running_scale = std::atoi(rex::cvar::GetFlagByName("resolution_scale").c_str());
+    return;
+  }
   const int32_t scale = RenderResolutionScale();
   rex::cvar::SetFlagByName("resolution_scale", std::to_string(scale));
-  REXLOG_INFO("Rendering at {}p (resolution_scale {}), upscaler {}, screen height {}", 720 * scale,
-              scale, REXCVAR_GET(upscaler), DisplayHeight());
+  g_running_scale = scale;
+  uint32_t main_pass = 16;
+  if (!rex::cvar::HasNonDefaultValue("native_main_pass_scale_sixteenths") &&
+      rex::cvar::GetFlagInfo("native_main_pass_scale_sixteenths")) {
+    g_main_pass_from_resolution = true;
+    main_pass = MainPassScaleSixteenths(scale);
+    rex::cvar::SetFlagByName("native_main_pass_scale_sixteenths", std::to_string(main_pass));
+  }
+  REXLOG_INFO(
+      "Rendering for {}: main 3D pass at {}p, the rest at {}p (resolution_scale {}), upscaler "
+      "{}, screen height {}",
+      REXCVAR_GET(render_resolution), 720 * (main_pass == 16 ? scale * 16 : main_pass) / 16,
+      720 * scale, scale, REXCVAR_GET(upscaler), DisplayHeight());
 }
 
 void SetPresenterSource(std::function<rex::ui::Presenter*()> source) {
@@ -344,15 +473,26 @@ void ApplyUpscaler() {
   // runtime offers it. The cvars cover a presenter created later; the paint config changes the
   // running one.
   const bool fsr3 = FsrEnabled();
-  rex::cvar::SetFlagByName("present_effect", fsr3 ? "fsr3" : "bilinear");
+  // FSR 1 also when the game's final image is smaller than the screen, even with sharpening off:
+  // its upscale (EASU) keeps edges that the bilinear stretch blurs (#2).
+  const bool fsr1 = !fsr3 && (SharpeningEnabled() || (SharpeningAvailable() && FsrUseful()));
+  const double cas_sharpness = REXCVAR_GET(sharpness) / 100.0;
+  rex::cvar::SetFlagByName("present_effect", fsr3 ? "fsr3" : fsr1 ? "fsr" : "bilinear");
   if (fsr3) rex::cvar::SetFlagByName("present_fsr_quality_mode", "nativeaa");
   rex::cvar::SetFlagByName("present_fsr_sharpness_reduction",
                            std::to_string(FsrSharpnessReduction()));
+  if (SharpeningAvailable()) {
+    rex::cvar::SetFlagByName("present_cas_additional_sharpness", std::to_string(cas_sharpness));
+  }
   rex::ui::Presenter* presenter = g_presenter_source ? g_presenter_source() : nullptr;
   if (!presenter) return;
   using Config = rex::ui::Presenter::GuestOutputPaintConfig;
   Config config = presenter->GetGuestOutputPaintConfigFromUIThread();
   config.SetEffect(fsr3 ? Config::Effect::kFsr3 : Config::Effect::kBilinear);
+#if defined(REX_HAS_FFX_SPATIAL)
+  if (fsr1) config.SetEffect(Config::Effect::kFsr);
+  config.SetCasAdditionalSharpness(float(cas_sharpness));
+#endif
   if (fsr3) config.SetFsrQualityMode(Config::FsrQualityMode::kNativeAa);
   config.SetFsrSharpnessReduction(float(FsrSharpnessReduction()));
   presenter->SetGuestOutputPaintConfigFromUIThread(config);
@@ -360,21 +500,42 @@ void ApplyUpscaler() {
 
 const char* RequiredRenderer() { return REXCVAR_GET(renderer) == "d3d12" ? "d3d12" : "vulkan"; }
 
+#if REX_PLATFORM_WIN32
+// One argument as CommandLineToArgvW reads it back: quoted, with the backslashes before a quote
+// doubled and embedded quotes escaped.
+static std::wstring QuoteArg(const std::wstring& arg) {
+  std::wstring result = L"\"";
+  size_t backslashes = 0;
+  for (const wchar_t c : arg) {
+    if (c == L'\\') {
+      ++backslashes;
+      continue;
+    }
+    result.append(c == L'"' ? backslashes * 2 + 1 : backslashes, L'\\');
+    backslashes = 0;
+    result += c;
+  }
+  result.append(backslashes * 2, L'\\');
+  result += L'"';
+  return result;
+}
+#endif
+
 bool Relaunch(const std::filesystem::path& game_folder) {
 #if REX_PLATFORM_WIN32
   // The same command line, with the game folder so the new process skips the launcher.
   const std::filesystem::path exe = rex::filesystem::GetExecutablePath();
-  std::wstring command = L"\"" + exe.wstring() + L"\"";
+  std::wstring command = QuoteArg(exe.wstring());
   int argc = 0;
   if (wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
     for (int i = 1; i < argc; ++i) {
       const std::wstring arg = argv[i];
       if (arg.starts_with(L"--launcher") || arg.starts_with(L"--game_data_root")) continue;
-      command += L" \"" + arg + L"\"";
+      command += L" " + QuoteArg(arg);
     }
     LocalFree(argv);
   }
-  command += L" \"--game_data_root=" + game_folder.wstring() + L"\"";
+  command += L" " + QuoteArg(L"--game_data_root=" + game_folder.wstring());
   STARTUPINFOW startup = {};
   startup.cb = sizeof(startup);
   PROCESS_INFORMATION process = {};
@@ -403,9 +564,10 @@ GameFolderCheck CheckGameFolder(const std::filesystem::path& chosen) {
     folder = chosen;
   } else {
     // Accept the folder that contains the extracted game, one level up.
-    for (const auto& entry : std::filesystem::directory_iterator(chosen, ec)) {
-      if (entry.is_directory(ec) && HasXex(entry.path())) {
-        folder = entry.path();
+    for (std::filesystem::directory_iterator it(chosen, ec), end; !ec && it != end;
+         it.increment(ec)) {
+      if (it->is_directory(ec) && HasXex(it->path())) {
+        folder = it->path();
         break;
       }
     }
@@ -648,6 +810,10 @@ bool ToggleSetting(const char* label, const char* cvar, const char* help) {
 }
 
 bool DisplayModeSetting() {
+#if REX_PLATFORM_ANDROID
+  // A phone always runs the game full screen.
+  return false;
+#endif
   bool fullscreen = rex::cvar::Query<bool>("fullscreen");
   int mode = fullscreen ? 0 : 1;
   return Row("Display mode", "F11 switches it while playing.", [&] {
@@ -666,15 +832,88 @@ bool DisplayModeSetting() {
   });
 }
 
-const std::vector<Choice> kResolutions = {
-    {"720p", "1280 x 720 (original)"},
-    {"1080p", "1920 x 1080"},
-    {"1440p", "2560 x 1440"},
-    {"4k", "3840 x 2160 (4K)"},
-};
+// The resolutions of a monitor (SDL's fullscreen modes, without duplicates from other refresh
+// rates), largest first; the first entry is the monitor's own (desktop) resolution.
+std::vector<std::pair<int, int>> MonitorResolutions(int monitor_setting) {
+  std::vector<std::pair<int, int>> sizes;
+  if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) return sizes;
+  int count = 0;
+  if (SDL_DisplayID* displays = SDL_GetDisplays(&count)) {
+    SDL_DisplayID display = SDL_GetPrimaryDisplay();
+    if (monitor_setting >= 1 && monitor_setting <= count) display = displays[monitor_setting - 1];
+    if (const SDL_DisplayMode* desktop = SDL_GetDesktopDisplayMode(display)) {
+      sizes.push_back({desktop->w, desktop->h});
+    }
+    int mode_count = 0;
+    if (SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(display, &mode_count)) {
+      for (int i = 0; i < mode_count; ++i) {
+        const std::pair<int, int> size{modes[i]->w, modes[i]->h};
+        if (size.first >= 640 && size.second >= 360 &&
+            std::find(sizes.begin(), sizes.end(), size) == sizes.end()) {
+          sizes.push_back(size);
+        }
+      }
+      SDL_free(modes);
+    }
+    SDL_free(displays);
+  }
+  SDL_QuitSubSystem(SDL_INIT_VIDEO);
+  if (sizes.size() > 1) {
+    std::sort(sizes.begin() + 1, sizes.end(), [](const auto& a, const auto& b) {
+      return a.first * a.second > b.first * b.second;
+    });
+  }
+  return sizes;
+}
+
+// Internal resolution choices: the monitor's resolutions, the original 1280x720, and the saved
+// value if it is none of those (another monitor's, or set by hand). Values are WIDTHxHEIGHT.
+const std::vector<Choice>& ResolutionChoices() {
+  static std::vector<std::pair<std::string, std::string>> storage;
+  static std::vector<Choice> choices;
+  static std::string cached_for;
+  const std::string monitor = SettingValue("monitor", "0");
+  const std::string current = SettingValue("render_resolution", "720p");
+  if (!choices.empty() && cached_for == monitor + "|" + current) return choices;
+  cached_for = monitor + "|" + current;
+  const auto sizes = MonitorResolutions(std::atoi(monitor.c_str()));
+  storage.clear();
+  auto add = [&](int width, int height, const char* note) {
+    const std::string value = std::to_string(width) + "x" + std::to_string(height);
+    for (const auto& entry : storage) {
+      if (entry.first == value) return;
+    }
+    std::string label = std::to_string(width) + " x " + std::to_string(height);
+    if (note) label += note;
+    storage.push_back({value, label});
+  };
+  for (size_t i = 0; i < sizes.size(); ++i) {
+    const bool original = sizes[i] == std::pair<int, int>{1280, 720};
+    add(sizes[i].first, sizes[i].second,
+        i == 0 ? (original ? " (screen, original)" : " (screen)") : original ? " (original)" : nullptr);
+  }
+  add(1280, 720, " (original)");
+#if REX_PLATFORM_ANDROID
+  // A phone reports only its own size: offer the usual 16:9 sizes up to it (lower is faster).
+  {
+    const int screen_height = sizes.empty() ? 1080 : std::min(sizes[0].first, sizes[0].second);
+    const std::pair<int, int> kSizes[] = {{1920, 1080}, {1600, 900}, {1280, 720}, {1024, 576},
+                                          {960, 540},   {854, 480},  {640, 360}};
+    for (const auto& [w, h] : kSizes) {
+      if (h <= screen_height) add(w, h, w == 1280 ? " (original)" : nullptr);
+    }
+  }
+#endif
+  const auto [width, height] = RenderResolutionSize(current);
+  add(width, height, nullptr);
+  choices.clear();
+  for (const auto& entry : storage) choices.push_back({entry.first.c_str(), entry.second.c_str()});
+  return choices;
+}
 const std::vector<Choice> kFrameRates = {
-    {"30", "30 FPS (original)"}, {"60", "60 FPS"},   {"120", "120 FPS"}, {"144", "144 FPS"},
-    {"165", "165 FPS"},          {"240", "240 FPS"}, {"0", "Unlimited"},
+    {"30", "30 FPS (original)"}, {"40", "40 FPS"},   {"60", "60 FPS"},   {"90", "90 FPS"},
+    {"120", "120 FPS"},          {"144", "144 FPS"}, {"165", "165 FPS"}, {"240", "240 FPS"},
+    {"0", "Unlimited"},
 };
 const std::vector<Choice> kAntiAliasing = {
     {"none", "Off"},
@@ -683,9 +922,37 @@ const std::vector<Choice> kAntiAliasing = {
 };
 
 constexpr const char* kResolutionHelp =
-    "Internal resolution: what the game renders at, before it is scaled to your screen (by FSR "
-    "when Upscaling is on). Higher values are sharper and cost more GPU time. The game can render "
-    "at 720p, 1440p or 4K only; 1080p renders at 1440p.";
+    "What the 3D scene renders at, before it is scaled to your screen (by FSR when it is on). "
+    "Higher values are sharper and cost more GPU time. The game's image is 16:9: on other "
+    "screens it fits inside the chosen size. In game, changes apply at once (Vulkan).";
+constexpr const char* kEffectsResolutionHelp =
+    "What the effects (bloom, blur, the final image) and the HUD render at: 1x is 720p, 2x "
+    "1440p, 3x 4K. Automatic picks the smallest one that holds the resolution. Lower is faster; "
+    "higher makes the HUD and effects sharper. Takes effect after a restart.";
+
+// Resolution row (the 3D scene). A setting saved with an older name (1080p...) is shown and
+// kept as WIDTHxHEIGHT.
+bool ResolutionSetting() {
+  const std::string current = SettingValue("render_resolution", "720p");
+  if (current.find('x') == std::string::npos) {
+    const auto [width, height] = RenderResolutionSize(current);
+    SetSetting("render_resolution", std::to_string(width) + "x" + std::to_string(height));
+  }
+  return ComboSetting("Resolution", "render_resolution", ResolutionChoices(), kResolutionHelp);
+}
+
+// Effects and HUD scale row (resolution_scale; needs a restart).
+bool EffectsResolutionSetting() {
+  static std::string automatic;
+  const int32_t nearest = std::clamp(int32_t(std::lround(RenderResolutionFactor())), 1, 3);
+  automatic = "Automatic (" + std::to_string(nearest) + "x, " + std::to_string(720 * nearest) + "p)";
+  const std::vector<Choice> choices = {{"auto", automatic.c_str()},
+                                       {"1", "1x (720p, original)"},
+                                       {"2", "2x (1440p)"},
+                                       {"3", "3x (4K)"}};
+  return ComboSetting("Effects and HUD", "effects_resolution", choices, kEffectsResolutionHelp);
+}
+
 constexpr const char* kFrameRateHelp =
     "30 FPS keeps the original console pacing with vsync. Higher limits run the game uncapped "
     "up to that rate; cutscenes keep their original speed.";
@@ -694,7 +961,9 @@ constexpr const char* kAntiAliasingHelp =
     "resolution to your screen: FSR 3.1 with Vulkan, FSR 4 with Direct3D 12 (the newest FSR your "
     "GPU driver offers: FSR 4.1 on Radeon RX 9000 and 7000, and on RX 6000 with recent drivers).\n\n"
     "The game's renderer has no motion vectors or camera jitter to give FSR, so it works on each "
-    "frame on its own, without the temporal detail it adds in PC games.";
+    "frame on its own, without the temporal detail it adds in PC games. It can only be chosen "
+    "when Effects and HUD render below your screen's height: at the same size it changed nothing "
+    "and still cost GPU time.";
 constexpr const char* kFsrVersionHelp =
     "Which FSR from AMD's runtime to use; Newest is what AMD picks for your GPU.";
 
@@ -703,14 +972,21 @@ const std::vector<Choice> kRenderers = {
     {"d3d12", "Direct3D 12"},
 };
 constexpr const char* kRendererHelp =
-    "Vulkan is the main renderer and the fastest. Direct3D 12 is there for AMD FSR 4, which AMD "
-    "ships for Direct3D 12 only. Changing it restarts the game when you press Play.";
+    "Vulkan is the main renderer and the fastest. Direct3D 12 is the alternative if Vulkan "
+    "gives you trouble. Changing it restarts the game when you press Play.";
 // Anti-aliasing: the game's FXAA, or AMD FSR, which also takes the internal resolution to the
 // screen. Stored as swap_post_effect, and upscaler for FSR.
 bool AntiAliasingSetting() {
   std::vector<Choice> choices = kAntiAliasing;
+  // With the effects and HUD at the screen's size FSR has nothing to scale: listed, not selectable.
+  const bool fsr_useful = FsrUseful(RenderResolutionScale());
+  static std::string fsr_label;
   if (FsrAvailable()) {
-    choices.push_back({"fsr", UsingD3D12() ? "AMD FSR 4 AA" : "AMD FSR 3.1 AA"});
+    fsr_label = UsingD3D12() ? "AMD FSR 4 AA" : "AMD FSR 3.1 AA";
+    if (!fsr_useful) {
+      fsr_label += " (Effects and HUD below " + std::to_string(DisplayHeight()) + "p)";
+    }
+    choices.push_back({"fsr", fsr_label.c_str()});
   }
   const std::string current = FsrEnabled() ? "fsr" : SettingValue("swap_post_effect", "none");
   const char* preview = current.c_str();
@@ -722,7 +998,10 @@ bool AntiAliasingSetting() {
     if (ImGui::BeginCombo("##combo", preview)) {
       for (const auto& choice : choices) {
         const bool selected = current == choice.value;
-        if (ImGui::Selectable(choice.label, selected) && !selected) {
+        const bool disabled = std::string_view(choice.value) == "fsr" && !fsr_useful;
+        if (ImGui::Selectable(choice.label, selected,
+                              disabled ? ImGuiSelectableFlags_Disabled : 0) &&
+            !selected) {
           const bool fsr = std::string_view(choice.value) == "fsr";
           rex::cvar::SetFlagByName("upscaler", fsr ? "fsr" : "off");
           SetSetting("swap_post_effect", fsr ? "none" : choice.value);
@@ -788,8 +1067,11 @@ constexpr const char* kButtonPromptsHelp =
 
 bool SharpnessSetting() {
   int value = REXCVAR_GET(sharpness);
-  return Row("Sharpness", "Sharpening strength of the upscaler. Changes apply immediately.", [&] {
-    if (!ImGui::SliderInt("##sharpness", &value, 0, 100, "%d%%")) return false;
+  return Row("Sharpness",
+             "AMD FSR 1 sharpening of the final image: 0 is off. When the game's image is smaller "
+             "than the window, FSR 1 also upscales it. Changes apply immediately.",
+             [&] {
+    if (!ImGui::SliderInt("##sharpness", &value, 0, 100, value ? "%d%%" : "Off")) return false;
     return rex::cvar::SetFlagByName("sharpness", std::to_string(value));
   });
 }
@@ -812,16 +1094,31 @@ bool GraphicsSettings(bool in_game) {
   if (D3D12Available()) {
     changed |= ComboSetting("Renderer", "renderer", kRenderers, kRendererHelp);
   }
-  changed |= ComboSetting("Internal resolution", "render_resolution", kResolutions, kResolutionHelp);
+  if (ResolutionSetting()) {
+    if (in_game) ApplyResolutionLive();
+    changed = true;
+  }
+  changed |= EffectsResolutionSetting();
+  if (in_game && g_running_scale && RenderResolutionScale() != g_running_scale) {
+    const std::string note = "Effects and HUD switch to " +
+                             std::to_string(RenderResolutionScale()) +
+                             "x the next time the game starts.";
+    MutedNote(note.c_str());
+  }
   changed |= ComboSetting("Texture filtering", "anisotropic_override", kTextureFiltering,
                           kTextureFilteringHelp);
-  changed |= AntiAliasingSetting();
+  if (AntiAliasingSetting()) {
+    // FSR is the presenter's paint effect, which changes at once; FXAA is the GPU's and needs a
+    // restart.
+    if (in_game) ApplyUpscaler();
+    changed = true;
+  }
   const bool fsr = FsrEnabled();
   if (fsr && UsingD3D12() && !rex::cvar::GetFlagByName("d3d12_fsr_versions").empty()) {
     changed |= ComboSetting("FSR version", "d3d12_fsr_version", FsrVersionChoices(),
                             kFsrVersionHelp);
   }
-  if (fsr && SharpnessSetting()) {
+  if ((fsr || SharpeningAvailable()) && SharpnessSetting()) {
     ApplyUpscaler();
     changed = true;
   }
@@ -829,8 +1126,10 @@ bool GraphicsSettings(bool in_game) {
   changed |= ToggleSetting("Show FPS counter", "show_fps", nullptr);
 
   if (in_game) {
-    MutedNote("Renderer, resolution, anti-aliasing and button icons apply the next "
-              "time the game starts.");
+    MutedNote(FsrAvailable() ? "Renderer, effects and HUD, FXAA and button icons apply the next "
+                               "time the game starts; the resolution and AMD FSR apply at once."
+                             : "Renderer, effects and HUD, FXAA and button icons apply the next "
+                               "time the game starts; the resolution and sharpness apply at once.");
   }
   return changed;
 }
@@ -1085,11 +1384,12 @@ void LauncherSettingsPage(LauncherState& state) {
     });
   }
   if (D3D12Available()) ComboSetting("Renderer", "renderer", kRenderers, kRendererHelp);
-  ComboSetting("Internal resolution", "render_resolution", kResolutions, kResolutionHelp);
+  ResolutionSetting();
+  EffectsResolutionSetting();
   ComboSetting("Texture filtering", "anisotropic_override", kTextureFiltering,
                kTextureFilteringHelp, "3");
   AntiAliasingSetting();
-  if (FsrEnabled()) SharpnessSetting();
+  if (FsrEnabled() || SharpeningAvailable()) SharpnessSetting();
   EndCard();
 }
 
@@ -1311,7 +1611,8 @@ bool DrawLauncher(LauncherState& state) {
     ImGui::SetTooltip("Choose the game folder first.");
   }
   if (can_play && !io.WantTextInput && state.capturing.empty() &&
-      ImGui::IsKeyPressed(ImGuiKey_Enter, false)) {
+      (ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
+       ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false))) {
     play_pressed = true;
   }
 
@@ -1348,9 +1649,21 @@ void StageSettings(const std::filesystem::path& config_path) {
                      [&](const char* name) { return key == name; }) == kSavedSettings.end()) {
       continue;
     }
-    std::string value = line.substr(line.find_first_not_of(' ', eq + 1));
-    if (value.size() >= 2 && (value.front() == '\'' || value.front() == '"')) {
-      value = value.substr(1, value.size() - 2);
+    const auto value_start = line.find_first_not_of(" \t", eq + 1);
+    if (value_start == std::string::npos) continue;
+    std::string value = line.substr(value_start);
+    if (value.front() == '\'' || value.front() == '"') {
+      // Up to the matching quote; anything after it (a comment) is dropped.
+      const auto close = value.find(value.front(), 1);
+      if (close == std::string::npos) continue;
+      value = value.substr(1, close - 1);
+    } else {
+      if (const auto comment = value.find(" #"); comment != std::string::npos) {
+        value.erase(comment);
+      }
+      const auto last = value.find_last_not_of(" \t\r");
+      if (last == std::string::npos) continue;
+      value.erase(last + 1);
     }
     g_staged[key] = value;
   }
@@ -1384,6 +1697,32 @@ void Launcher::SetFolder(const std::filesystem::path& folder) {
   }
 }
 
+#if REX_PLATFORM_ANDROID
+namespace {
+std::mutex g_android_folder_mutex;
+std::optional<std::filesystem::path> g_android_folder;
+}  // namespace
+
+// Asks GameActivity to show the system's folder picker.
+void ChooseAndroidGameFolder() {
+  auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+  auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
+  if (!env || !activity) return;
+  jclass cls = env->GetObjectClass(activity);
+  if (jmethodID method = env->GetMethodID(cls, "chooseGameFolder", "()V")) {
+    env->CallVoidMethod(activity, method);
+  }
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  env->DeleteLocalRef(cls);
+  env->DeleteLocalRef(activity);
+}
+
+std::optional<std::filesystem::path> TakeAndroidGameFolder() {
+  std::lock_guard lock(g_android_folder_mutex);
+  return std::exchange(g_android_folder, std::nullopt);
+}
+#endif
+
 void Launcher::OnDraw(ImGuiIO& io) {
   using ui::g_scale;
   if (started_) return;
@@ -1410,6 +1749,13 @@ void Launcher::OnDraw(ImGuiIO& io) {
   ui::TitleBlock("Tony Hawk's Proving Ground  -  PC recompilation");
 
   ui::SectionHeader("GAME FILES");
+#if REX_PLATFORM_ANDROID
+  // The system's folder picker runs in the activity (GameActivity.chooseGameFolder), which hands
+  // the folder back through TakeAndroidGameFolder.
+  if (auto picked = TakeAndroidGameFolder()) SetFolder(*picked);
+  ImGui::TextWrapped("%s", path_buffer_);
+  if (ImGui::Button("Change game folder", ImVec2(-FLT_MIN, 40 * s))) ChooseAndroidGameFolder();
+#else
   const float browse_width = 120 * s;
   ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - browse_width -
                           ImGui::GetStyle().ItemSpacing.x);
@@ -1423,6 +1769,7 @@ void Launcher::OnDraw(ImGuiIO& io) {
   if (ImGui::Button("Browse...", ImVec2(browse_width, 0))) {
     if (auto picked = PickFolder("Select the Proving Ground game folder")) SetFolder(*picked);
   }
+#endif
   switch (check_.status) {
     case GameFolderCheck::Status::kEmpty:
       ImGui::PushStyleColor(ImGuiCol_Text, ui::kMutedColor);
@@ -1462,8 +1809,9 @@ void Launcher::OnDraw(ImGuiIO& io) {
     rex::cvar::SetFlagByName("show_launcher", show ? "true" : "false");
   }
   if (ImGui::IsItemHovered()) {
-    ImGui::SetTooltip("Start the game directly next time. Press Insert in game to change "
-                      "options, or start with --launcher to see this screen again.");
+    ImGui::SetTooltip("Start the game directly next time. Press Insert (or View + Menu on a "
+                      "controller) in game to change options, or start with --launcher to see "
+                      "this screen again.");
   }
 
   ImGui::Dummy(ImVec2(0, 8 * s));
@@ -1483,7 +1831,7 @@ void Launcher::OnDraw(ImGuiIO& io) {
 
   ui::PushFont(ui::g_small);
   ImGui::PushStyleColor(ImGuiCol_Text, ui::kMutedColor);
-  ImGui::TextUnformatted("In game: Insert opens the options menu.");
+  ImGui::TextUnformatted("In game: Insert, or View + Menu on a controller, opens the options menu.");
   ImGui::PopStyleColor();
   ImGui::PopFont();
   ImGui::End();
@@ -1503,15 +1851,23 @@ GameMenu::GameMenu(rex::ui::ImGuiDrawer* drawer, std::filesystem::path config_pa
     : ImGuiDialog(drawer), config_path_(std::move(config_path)), on_close_(std::move(on_close)) {}
 
 GameMenu::~GameMenu() {
+  ReleaseMenuGamepad(GetIO());
   if (dirty_) SaveSettings(config_path_);
 }
 
 void GameMenu::OnDraw(ImGuiIO& io) {
   using ui::g_scale;
   const float s = g_scale;
+  // The controllers drive the menu while it is open (the game sees them untouched).
+  FeedMenuGamepad(io);
   const float width = std::min(560.0f * s, io.DisplaySize.x - 32.0f * s);
   ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f),
                           ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+  // Focused when it opens, so the controller moves through it without a click first.
+  if (!focused_) {
+    ImGui::SetNextWindowFocus();
+    focused_ = true;
+  }
   ImGui::SetNextWindowSize(ImVec2(width, 0), ImGuiCond_Always);
   bool open = true;
   ImGui::Begin("Options##pg_menu", &open,
@@ -1544,21 +1900,77 @@ void GameMenu::OnDraw(ImGuiIO& io) {
       }
       ImGui::EndTabItem();
     }
-    if (ImGui::BeginTabItem("Advanced")) {
+    if (ImGui::BeginTabItem("Performance")) {
       ImGui::PushStyleColor(ImGuiCol_Text, ui::kMutedColor);
-      ImGui::TextWrapped("Renderer options for troubleshooting. The defaults are the fastest.");
+      ImGui::TextWrapped(
+          "Shortcuts past the emulated Xbox 360 GPU, most of them by the native renderer "
+          "(Vulkan). All are on by default and the image should not change; turn one off if you "
+          "see a glitch, to find which one causes it. Changes apply at once and last until the "
+          "game closes. Hover one for what it does.");
       ImGui::PopStyleColor();
-      dirty_ |= ui::ToggleSetting("Draw extents on CPU", "execute_unclipped_draw_vs_on_cpu",
-                     "Runs the vertex shader on the CPU for draws without a viewport, so render "
-                     "target copies only cover what was drawn (about 2.7 ms of GPU time per frame "
-                     "at 1440p).");
-      dirty_ |= ui::ToggleSetting("Threaded submission", "vulkan_async_submission",
-                     "Records and submits Vulkan command buffers on a separate thread.");
-      dirty_ |= ui::ToggleSetting("Early vblank after swap", "vblank_after_swap",
-                     "Without vsync, delivers the game's vblank as soon as a swap is processed.");
-      dirty_ |= ui::ToggleSetting("Real-time cutscene clock", "uncapped_real_time",
-                     "Keeps cutscenes at their original speed when the frame rate is above 30. "
-                     "Takes effect after a restart.");
+      struct PerfToggle {
+        const char* label;
+        const char* cvar;
+        const char* help;
+      };
+      static constexpr PerfToggle kPerfToggles[] = {
+          {"Native model drawing", "native_mesh_draw",
+           "Draws the game's models straight from what the renderer learned the first time it "
+           "saw each one, instead of emulating every draw."},
+          {"Reuse model textures", "native_draw_replay",
+           "Reuses the textures and samplers of a model drawn again with the same ones."},
+          {"Reuse model state", "native_draw_fast",
+           "Reuses the pipeline and constants of a model drawn again in the same state."},
+          {"Keep model texture sets", "native_texture_sets",
+           "Keeps each model's texture bindings across frames instead of writing them again."},
+          {"Trust static model data", "gpu_trust_native_ranges",
+           "Checks the game's static model data once, not on every draw."},
+          {"Skip unchanged targets", "gpu_render_target_update_memo",
+           "Skips the render target setup when nothing about it changed since the last draw."},
+          {"Fast clears", "gpu_clear_as_render_target_clear",
+           "Clears the screen and depth directly instead of drawing the game's clear shapes."},
+          {"Direct copies to textures", "gpu_resolve_direct_texture",
+           "Copies finished images (reflections, shadows, effects) straight into the textures "
+           "that read them, without the emulated memory in between."},
+          {"Fewer render pass breaks", "native_hoist_texture_loads",
+           "Loads textures before a render pass instead of interrupting it (helps most on "
+           "phones and integrated GPUs)."},
+          {"Skip overwritten copies", "render_target_skip_overwritten_transfers",
+           "Doesn't copy old image contents that the next draw covers completely."},
+          {"Simpler texture shaders", "vulkan_texture_sign_specialization",
+           "Builds shaders for the texture formats really in use (applies to shaders built "
+           "from now on)."},
+          {"Present only new frames", "swap_waits_for_new_frame",
+           "Waits for the game's next frame instead of showing the last one again, for even "
+           "frame pacing above 60 FPS."},
+          {"Draw extents on CPU", "execute_unclipped_draw_vs_on_cpu",
+           "Runs the vertex shader on the CPU for draws without a viewport, so render target "
+           "copies only cover what was drawn (about 2.7 ms of GPU time per frame at 1440p)."},
+          {"Threaded submission", "vulkan_async_submission",
+           "Records and submits Vulkan command buffers on a separate thread."},
+          {"Early vblank after swap", "vblank_after_swap",
+           "Without vsync, delivers the game's vblank as soon as a swap is processed."},
+      };
+      if (ImGui::BeginTable("##perf", 2, ImGuiTableFlags_SizingStretchSame)) {
+        for (const auto& toggle : kPerfToggles) {
+          if (!rex::cvar::GetFlagInfo(toggle.cvar)) continue;
+          ImGui::TableNextColumn();
+          bool value = rex::cvar::Query<bool>(toggle.cvar);
+          ImGui::PushID(toggle.cvar);
+          if (ImGui::Checkbox(toggle.label, &value)) {
+            rex::cvar::SetFlagByName(toggle.cvar, value ? "true" : "false");
+            dirty_ = true;
+          }
+          if (ImGui::IsItemHovered() && ImGui::BeginTooltip()) {
+            ImGui::PushTextWrapPos(360.0f * s);
+            ImGui::TextUnformatted(toggle.help);
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+          }
+          ImGui::PopID();
+        }
+        ImGui::EndTable();
+      }
       ImGui::EndTabItem();
     }
     if (ImGui::BeginTabItem("About")) {
@@ -1568,6 +1980,7 @@ void GameMenu::OnDraw(ImGuiIO& io) {
       ImGui::Dummy(ImVec2(0, 4 * s));
       ImGui::PushStyleColor(ImGuiCol_Text, ui::kMutedColor);
       ImGui::TextUnformatted("Insert            Options menu");
+      ImGui::TextUnformatted("View + Menu       Options menu (controller; Menu closes it)");
       ImGui::TextUnformatted("F11               Fullscreen");
       ImGui::PopStyleColor();
       ImGui::EndTabItem();
@@ -1605,3 +2018,17 @@ void FpsOverlay::OnDraw(ImGuiIO& io) {
 }
 
 }  // namespace pg
+
+#if REX_PLATFORM_ANDROID
+// GameActivity, after the folder picker: the game folder the launcher should use.
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_newbie1337x_provingground_GameActivity_nativeSetGameFolder(JNIEnv* env, jclass,
+                                                                          jstring folder) {
+  const char* chars = env->GetStringUTFChars(folder, nullptr);
+  {
+    std::lock_guard lock(pg::g_android_folder_mutex);
+    pg::g_android_folder = rex::to_path(chars);
+  }
+  env->ReleaseStringUTFChars(folder, chars);
+}
+#endif
