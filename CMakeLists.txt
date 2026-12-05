@@ -82,6 +82,7 @@ set(PG_SOURCES
     src/native/pg_engine_hooks.cpp
     src/native/pg_pass_stats.cpp
     src/native/pg_occlusion_queries.cpp
+    src/native/pg_render_tracking_probe.cpp
 )
 if(WIN32)
     # The launcher window draws with Dear ImGui's Win32 and Direct3D 11 backends.
